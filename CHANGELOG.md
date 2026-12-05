@@ -2,20 +2,71 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.17.1] — 2026-12-05
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.69.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.68.2` | `v0.69.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.43.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.40.0` | `v0.43.0` |
+| `github.com/oekit/logx` | `v0.12.1` | `v0.14.0` |
+| `github.com/oekit/pkg` | `v0.61.5` | `v0.68.2` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.42.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.40.0` | `v0.42.0` |
+| `github.com/oekit/logx` | `v0.12.1` | `v0.14.0` |
+| `github.com/oekit/pkg` | `v0.61.5` | `v0.65.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+
+- 文档(agents)：防过度抽象红线——确定性调度判据进既有归属面（issue #177）
+- 文档(adr)：ADR-001 分面声明——治理面 canon 指向 matrix-tools ADR-003（双 ADR 协调）
+
+PR #179 评论所提方案 A 的本仓半边：ADR-001=仓内面 canon（对照表详版/
+四条理由/适配器测试面），matrix-tools ADR-003=治理面 canon（三方案拒收面/
+门禁接线）；反向指针在 matrix-tools#275。实现锚点两仓实际包路径为准。
+Refs oagentkit/agent#174
+
+
+- 测试(contract)：中断/恢复/介入三行为契约测试——消费方半边（issue #176）
+
+两仓各跑一半：本仓钉消费方组合行为（事件面对账/终态词表/守卫拒绝），
+机制半边归 kernel#523 故障注入矩阵，分工成文在测试头注释。
+
+
 ## [v0.17.0] — 2026-11-28
-
-### 新增(test)：中断/恢复/用户介入三行为契约测试（#176）
-
-行为契约消费方半边（两仓各跑一半：机制半边 kernel#523 故障注入矩阵）：
-- agentrun/contract_interrupt_resume_test.go：①中断→继续（预算断流后
-  事件面对账落台账，恢复跑已完成步骤重放不执行——整链每步至多一次）；
-  ②用户介入→恢复（WithCancelCause 携带唯一哨兵 ⇒ 落非空终态 cancelled，
-  空串/failed 误判判红——对标 kernel #333 滞留 running 形态；哨兵身份按值
-  不按文案，同文案复制件不认领）；③派发子 Agent 失败→回父（DenyError
-  结构化拒绝三路径 + 子失败回落，父侧每条出口落终态不留 running 残留）
-- contract mock 只复刻消费方语义（完成台账+严格递增落账 / 唯一哨兵身份），
-  不复刻机制实现——tier3 不 import kernel 的分层红线；跨仓同形对账由
-  goagent-runtime bridge/agentiface 适配器测试兜
 
 ### 新增(iface)：Agent 窄接口归属裁决 + agentrun 适配器（#174）
 
