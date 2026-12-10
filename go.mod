@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/cloudwego/eino v0.9.21
 	github.com/cloudwego/eino-ext/components/model/openai v0.1.13
-	github.com/oagentkit/llm v0.27.1
+	github.com/oagentkit/llm v0.27.2
 	github.com/oagentkit/textx v0.14.1
 	github.com/oekit/pkg v0.76.0
 	gopkg.in/yaml.v3 v3.0.1
