@@ -2,6 +2,10 @@
 # yi-nology/goagent-kernel docs/api-compat.md：breaking 四类 / 三级承诺 / 晋级三维）
 version: 1
 packages:
+  - pkg: msg
+    level: Experimental
+    since: v0.18.0
+    reason: Agent↔模型中立消息数据面（agent#193 大档 / runtime ADR-0021 落地件——Message/Usage 四重身的 canonical）；零依赖纯形状与归并算法，新立包未过一个 minor 无 breaking 窗口（api-compat.md 晋级条件一），初值如实记为不承诺兼容
   - pkg: agentrun
     level: Experimental
     since: v0.16.0
