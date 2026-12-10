@@ -15,6 +15,7 @@
   （ADR-0003 接缝判据）、域形状（CostUSD/int64/DurationMS）保留对译
 - 登记 AGENTS 包清单 + api-lifecycle（Experimental, since v0.18.0）
 
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/logx v0.15.1
 - 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.45.0
 
 | 依赖 | 现地板 | 抬到 |
