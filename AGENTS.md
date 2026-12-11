@@ -10,7 +10,8 @@
 `iface/`
 `msg/`         ← 新增（agent#193 / runtime ADR-0021）：Agent↔模型中立消息数据面
                  （Message/ToolCall/ToolSpec/Delta/Response/Usage + Role/DeltaKind
-                 传输词 + DeltaAggregator 归并器）；零依赖（stdlib only），
+                 传输词 + DeltaAggregator 归并器；ToolSpec.Mutating 变更性**声明面**
+                 agent#205——声明优先、词表兜底）；零依赖（stdlib only），
                  事件词表与模型接口不归本包
 `agentrun/`
 `roundguard/`
