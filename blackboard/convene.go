@@ -44,6 +44,12 @@ func Convene(ctx context.Context, b *Board, specialists []Specialist, opts *Conv
 	cursor := make(map[string]int64, len(specialists))
 	rounds := 0
 	for r := 0; r < maxRounds; r++ {
+		// ctx 取消即收场（agent#203）：ctx 只透传给 Specialist.Act，Act 是否
+		// 尊重取消全凭实现自觉——不尊重 ctx 的专家（纯函数型判据很常见）会让
+		// Convene 在调用方取消后继续烧满全部轮次与全部专家调用。
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		rounds++
 		contributed, err := runRound(ctx, b, specialists, cursor, r+1)
 		if err != nil {
@@ -88,6 +94,11 @@ func runRound(ctx context.Context, b *Board, specialists []Specialist, cursor ma
 	for _, sp := range specialists {
 		if sp.Act == nil {
 			continue
+		}
+		// 每位专家前查一次 ctx（agent#203）：取消发生在专家之间时，后面的专家
+		// 不再被调用（Act 不必自己尊重 ctx，取消感知由本层兜住）。
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
 		did, actErr := sp.Act(ctx, b, cursor[sp.Name])
 		if actErr != nil {

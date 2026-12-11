@@ -224,6 +224,12 @@ const (
 	EventToolResult     = "tool_result"
 	EventReasoningDelta = "reasoning_delta"
 	EventTextDelta      = "text_delta"
+	// EventPlan 计划产出（Plan-and-Execute 的规划器产出计划，agent#201）。
+	// Text = 计划 JSON（eino planexecute 的 plan 工具参数原文）。
+	EventPlan = "plan"
+	// EventReplan 修订计划产出（Plan-and-Execute 的重规划器改计划，agent#201）。
+	// Text = 修订后的计划 JSON。终稿不走此型（终稿是 EventText）。
+	EventReplan = "replan"
 	// EventAttemptRetry 内部整程重跑标记（v0.14.7）：WithRetry 的首跑失败→重试边界
 	// 此前完全静默，时间线上只剩「两段近似重复环节」无从解释（bianque 批次二百九十五
 	// 为协议级重试补过同款留痕，内部级是词表缺口）。Text=首跑失败原因（含救回标注）。
@@ -340,10 +346,11 @@ func runWithRetry(ctx context.Context, cfg Config, query, retryQuery string, onE
 	if llm.IsRateLimitError(err) {
 		if hint := llm.RetryAfterFrom(ctx); hint > 0 {
 			if wait := llm.SelectRetryDelay(0, hint); wait > 0 {
-				select {
-				case <-ctx.Done():
-					return "", ctx.Err()
-				case <-time.After(wait):
+				// 计时器随 ctx 取消**即刻释放**（agent#204）：time.After 的计时器
+				// 在 ctx 先取消时仍 armed 到自然触发——wait 经 SelectRetryDelay +
+				// Retry-After 采信可到分钟级，高并发取消场景下滞留 timer 堆积。
+				if err := waitCtx(ctx, wait); err != nil {
+					return "", err
 				}
 			} else {
 				return "", err // 建议超钳制：超长限流窗口，不原地重跑
@@ -368,6 +375,28 @@ func runWithRetry(ctx context.Context, cfg Config, query, retryQuery string, onE
 		onEvent(Event{Type: EventAttemptRetry, Text: err.Error() + mark})
 	}
 	return run(ctx, cfg, rq, onEvent)
+}
+
+// waitCtx 等待 d 时长；ctx 先取消则立即返回 ctx.Err()。
+//
+// 计时器用 NewTimer 而非 time.After（agent#204）：time.After 的计时器在 ctx
+// 先取消时仍 armed 到自然触发——重试等待经 SelectRetryDelay + Retry-After
+// 采信可到分钟级，高并发取消场景下滞留 timer 堆积（每次取消留一个分钟级
+// 定时器，量随取消次数线性涨）。NewTimer + Stop 让计时器随取消即刻释放。
+//
+// 延迟值语义逐字不变（等满 d 才返回 nil；ctx 取消优先）。
+func waitCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 // run 核心：构造 ADK agent → Runner.Query → drain 事件流。

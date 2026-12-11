@@ -52,12 +52,24 @@ type Message struct {
 	ToolCallID string
 }
 
-// ToolSpec 暴露给模型的工具面（描述 + 参数模式）。
+// ToolSpec 暴露给模型的工具面（描述 + 参数模式 + 变更性声明）。
 type ToolSpec struct {
 	Name        string
 	Description string
 	// Parameters JSON Schema 文本；空串 = 不声明参数模式。
 	Parameters string
+	// Mutating 变更性声明（可选）：true = 变更类（非幂等，重跑会重复施加
+	// 副作用）、false = 只读/幂等；nil = **未声明**（消费方回落各自的启发式
+	// 判据，如 agentrun 的动词词表）。
+	//
+	// 为什么要有这个字段（agent#205）：变更性判据此前只有「工具名动词启发式」
+	// 一条路——跨语言工具名、含动词却只读的名字（get_or_create）、复合名都会
+	// 漂，而漏判的方向是**重复施加副作用**（邮件重发/资金重复转账）。工具
+	// 自己知道它改不改变世界，声明比猜名字可靠。
+	//
+	// nil（未声明）与 false（声明为只读）**不是一回事**：前者让消费方回落启发式，
+	// 后者是明确的只读声明。
+	Mutating *bool
 }
 
 // Response 一次模型调用响应（数据面形状；宿主的接缝接口签名引用它——

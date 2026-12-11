@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+
+	"github.com/oagentkit/agent/msg"
 )
 
 // MutatingVerbs 变更类工具动词段表（可扩展：调用方按领域补充后 IsMutatingTool 即生效；
@@ -63,6 +65,64 @@ func IsMutatingTool(name string) bool {
 		}
 	}
 	return false
+}
+
+// IsMutatingSpec 变更性两形态判定：**声明优先、词表兜底**。
+//
+// 两形态（agent#205）：
+//  1. **声明形态**——ToolSpec.Mutating 非 nil ⇒ 按声明判定（true=变更类、
+//     false=只读/幂等）；工具自己知道它改不改变世界，比猜名字可靠；
+//  2. **词表形态**——未声明（nil）⇒ 回落 IsMutatingTool 的动词词表启发式。
+//
+// 既有词表行为对**未声明**工具逐字不变（同一份 MutatingVerbs、同一套分段规则）。
+//
+// 接进重试守卫：Config.MutabilityClassifier 是「整体接管」判定通道（⚠️ 接管
+// 的是**全部**判定——含豁免集语义，不是「只在声明命中时接管」），因此由声明
+// 构造的分类器要自己兜住词表：MutabilityFromSpecs 已按此口径实现。
+func IsMutatingSpec(spec msg.ToolSpec) bool {
+	if spec.Mutating != nil {
+		return *spec.Mutating
+	}
+	return IsMutatingTool(spec.Name)
+}
+
+// MutabilityFromSpecs 由工具声明面构造变更性分类器（供 Config.MutabilityClassifier
+// 装配）：**声明优先、词表兜底**——声明表里有的按声明（true/false 都按），
+// 没有的回落 IsMutatingTool 的动词词表。
+//
+// 名称查找三形态（原样 / 小写 / 剥 `server.` 前缀的裸名）——与
+// SideEffectTracker 的豁免集查找同口径：模型可能发裸名也可能发
+// `server.工具名` 规范名（MCP 契约，见 Config.ToolAliases），只按原样名查会整类失配。
+//
+// 未声明的工具不进声明表（落到词表兜底）——「未声明」与「声明为只读」不是
+// 一回事（见 msg.ToolSpec.Mutating）。
+func MutabilityFromSpecs(specs []msg.ToolSpec) func(name string) bool {
+	declared := make(map[string]bool, len(specs)*3)
+	for _, spec := range specs {
+		if spec.Mutating == nil {
+			continue
+		}
+		for _, key := range specNameKeys(spec.Name) {
+			declared[key] = *spec.Mutating
+		}
+	}
+	return func(name string) bool {
+		if v, ok := declared[name]; ok {
+			return v
+		}
+		if v, ok := declared[strings.ToLower(name)]; ok {
+			return v
+		}
+		if v, ok := declared[bareToolName(name)]; ok {
+			return v
+		}
+		return IsMutatingTool(name)
+	}
+}
+
+// specNameKeys 工具名的查找键（原样 / 小写 / 剥前缀裸名）。
+func specNameKeys(name string) []string {
+	return []string{name, strings.ToLower(name), bareToolName(name)}
 }
 
 // splitToolName 工具名分段：小写后按下划线/点/连字符切分（连续分隔符不产空段）。

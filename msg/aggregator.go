@@ -35,11 +35,17 @@ import "strings"
 //
 // 零值即可用；非并发安全（单次模型调用内使用）。
 type DeltaAggregator struct {
-	texts   []string
-	order   []int
-	frags   map[int]*fragCall
-	usage   Usage
-	dropped int
+	texts []string
+	order []int
+	frags map[int]*fragCall
+	usage Usage
+	// usageReported 是否收到过 usage 片段（"未上报" 的判据）。
+	//
+	// 为什么不用「累计值非零」当判据：Response.Usage 的契约是「nil = 未上报」
+	// （msg.go）——「上报了但恰好是 0」与「没上报」必须可区分，否则宿主看到
+	// &Usage{} 会当成「模型报了零用量」，而真实来源是「这次没有计量」。
+	usageReported bool
+	dropped       int
 }
 
 // fragCall 归并中的工具调用。
@@ -56,6 +62,7 @@ func (a *DeltaAggregator) Add(d Delta) {
 		a.addFragment(*d.ToolCall)
 	}
 	if d.Usage != nil {
+		a.usageReported = true
 		a.usage.PromptTokens += d.Usage.PromptTokens
 		a.usage.CachedTokens += d.Usage.CachedTokens
 		a.usage.CompletionTokens += d.Usage.CompletionTokens
@@ -99,7 +106,16 @@ func (a *DeltaAggregator) Text() string {
 	return strings.Join(a.texts, "")
 }
 
-// Response 归并后的响应：正文 + 工具调用（按首次出现顺序）。
+// Response 归并后的响应：正文 + 工具调用（按首次出现顺序）+ **已累计的计量**。
+//
+// 计量回填（agent#202）：归并器已逐字段累加 usage，但此前 Response() 不带
+// usage——宿主用 Response() 这**单一出口**拼响应时会静默丢计量（面板归零、
+// 预算侧少算），且必须再单独取一次 Usage() 自己拼回去（双出口易漏采）。
+// ⇒ 计量与内容**同一出口**：收到过 usage 片段时 Response().Usage 非 nil。
+//
+// 「未上报」保持 nil（msg.go 的 Response.Usage 契约）：本轮一次 usage 片段都
+// 没收到 ⇒ Usage 为 nil（与改动前逐字一致）；收到过 ⇒ 回填累计值——**即使
+// 累计值全零也回填**（上报了零用量与没上报是两件事，判据是「有没有片段」）。
 func (a *DeltaAggregator) Response() Response {
 	resp := Response{Content: a.Text()}
 	for _, idx := range a.order {
@@ -109,6 +125,10 @@ func (a *DeltaAggregator) Response() Response {
 			Name:      c.name,
 			Arguments: c.args.String(),
 		})
+	}
+	if a.usageReported {
+		usage := a.usage
+		resp.Usage = &usage
 	}
 	return resp
 }

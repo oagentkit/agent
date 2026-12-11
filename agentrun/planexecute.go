@@ -61,12 +61,59 @@ type PlanExecuteResult struct {
 }
 
 // PlanAndExecute 运行 Plan-and-Execute。
-func PlanAndExecute(ctx context.Context, cfg PlanExecuteConfig, goal string) (*PlanExecuteResult, error) {
+//
+// 事件出口（agent#201）：opts 与 Run 入口同构（WithOnEvent 过程事件 / WithRetry
+// 失败回喂重试一次）。P&E 是同包第二编排入口，此前**零事件出口**——长链路任务
+// （默认 MaxSteps=10，每步 planner+executor+replanner 多次模型调用）跑几分钟
+// 宿主看不到任何进度信号，也接不上 SideEffectTracker（它依赖事件里的工具调用）。
+//
+// 事件映射（新增 plan/replan 两型，执行器走既有词表）：
+//
+//	EventPlan       规划器产出的计划（Text = 计划 JSON）
+//	EventReplan     重规划器产出的修订计划（Text = 计划 JSON）
+//	EventToolCall   执行器的工具调用声明
+//	EventToolResult 执行器的工具结果
+//	EventReasoning  执行器的思考
+//	EventText       终稿（成功收尾时**一次**；执行器每步的收束正文不外发——
+//	                步骤产出已由工具调用/结果覆盖，EventText 保持「终稿」单义，
+//	                与 Run 路径「EventText = 终稿」同义）
+//
+// 计量出口：**不新增第二份计量通道**——P&E 恒非流式，计量与 Run 的非流式路径
+// 同口径（经 llm 的 callbacks 计量面采集）；Run 式的 Config.OnUsage 是**流式专用**
+// （流式下 callbacks 拿不到 usage），对本入口不适用。
+//
+// WithRetry 语义与 Run 一致：retryQuery **完整替换** goal（不是追加）。
+func PlanAndExecute(ctx context.Context, cfg PlanExecuteConfig, goal string, opts ...RunOption) (*PlanExecuteResult, error) {
+	var o runOpts
+	for _, opt := range opts {
+		opt(&o)
+	}
 	if cfg.Planner == nil || cfg.Executor == nil {
 		return nil, fmt.Errorf("agentrun: Planner/Executor 不能为空")
 	}
 	maxSteps := maxStepsOr(cfg.MaxSteps)
 
+	res, err := planExecuteOnce(ctx, cfg, maxSteps, goal, o.onEvent)
+	if err != nil && o.retryQuery != "" {
+		// 失败回喂重试：整程重跑（计划重来一遍），retryQuery 完整替换 goal。
+		// 留痕事件与 Run 同型（EventAttemptRetry）——时间线上不出现「两段近似
+		// 重复的环节」而无解释。
+		if o.onEvent != nil {
+			o.onEvent(Event{Type: EventAttemptRetry, Text: err.Error()})
+		}
+		res, err = planExecuteOnce(ctx, cfg, maxSteps, o.retryQuery, o.onEvent)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if o.onEvent != nil {
+		o.onEvent(Event{Type: EventText, Text: res.Text})
+	}
+	return res, nil
+}
+
+// planExecuteOnce 单次 P&E 执行：装配 → 跑 → drain 事件 → 定稿。
+func planExecuteOnce(ctx context.Context, cfg PlanExecuteConfig, maxSteps int, goal string, onEvent func(Event)) (*PlanExecuteResult, error) {
 	pe, err := buildPlanExecute(ctx, cfg, maxSteps)
 	if err != nil {
 		return nil, err
@@ -84,27 +131,12 @@ func PlanAndExecute(ctx context.Context, cfg PlanExecuteConfig, goal string) (*P
 	// ⚠️ 只看流末一个（不扫全部消息）是刻意的：扫全部会把中间步骤的
 	// {"response":...} 输出认成终稿。代价是「流末恰好不是信封」时拿不到信封，
 	// 那种情况按纯文本终稿处理（agent#58）。
-	var lastAssistant string
-	sawRespond := false
-	err = drainEventsFull(iter, "plan-execute", func(event *adk.AgentEvent) error {
-		if event.Action != nil && event.Action.BreakLoop != nil {
-			sawRespond = true
-			return nil
-		}
-		if event.Output == nil || event.Output.MessageOutput == nil {
-			return nil
-		}
-		mv := event.Output.MessageOutput
-		if mv.Role == schema.Assistant && mv.Message != nil &&
-			len(mv.Message.ToolCalls) == 0 && mv.Message.Content != "" {
-			lastAssistant = mv.Message.Content // 只缓存：drain 结束后才定稿
-		}
-		return nil
-	})
+	h := &planEventHandler{onEvent: onEvent, toolCalled: map[string]string{}}
+	err = drainEventsFull(iter, "plan-execute", h.handle)
 	if err != nil {
 		return nil, err
 	}
-	if !sawRespond {
+	if !h.sawRespond {
 		return nil, fmt.Errorf("agentrun: plan-execute 未产出最终答复（max_steps=%d，replanner 未判定完成）", maxSteps)
 	}
 	// 非信封形态是合法的终稿（agent#58）：`respond` 是**期望**的收尾方式，
@@ -116,11 +148,108 @@ func PlanAndExecute(ctx context.Context, cfg PlanExecuteConfig, goal string) (*P
 	// 那句话会把人指向错误的排查方向）。判空取**解包后**的答案——信封里装
 	// 空白（`{"response":"   "}`）同样是没给答案，只判原文会把它当成非空终稿
 	// 原样返回一串空白。
-	answer := unwrapRespond(lastAssistant)
+	answer := unwrapRespond(h.lastAssistant)
 	if strings.TrimSpace(answer) == "" {
 		return nil, fmt.Errorf("agentrun: plan-execute 未产出终稿（max_steps=%d，最终答复为空）", maxSteps)
 	}
 	return &PlanExecuteResult{Text: answer}, nil
+}
+
+// P&E 内部 agent 名（eino adk/prebuilt/planexecute 的 agent 名）——事件面按
+// 产出方分派：规划器=计划、重规划器=修订计划或终稿。
+const (
+	planAgentName   = "planner"
+	replanAgentName = "replanner"
+)
+
+// planEventHandler P&E 事件消费：终稿判定（lastAssistant/sawRespond）+ 三路产出
+// 的观测面映射（agent#201）。
+//
+// 终稿判定口径与既有实现**逐字一致**（计划 JSON / 步骤收束正文 / respond 信封
+// 都经 lastAssistant 这一个口子，末条为准）——本次只加事件出口，不改判定。
+type planEventHandler struct {
+	onEvent    func(Event)
+	toolCalled map[string]string // tool_call id → 工具名（回填 tool_result）
+	// lastAssistant 末条「assistant 且无工具调用且正文非空」的消息正文（终稿候选）。
+	lastAssistant string
+	// sawRespond 是否收到框架的 BreakLoop 信号（replanner 判定完成）。
+	sawRespond bool
+}
+
+// handle 消费一个 ADK 事件。
+func (h *planEventHandler) handle(event *adk.AgentEvent) error {
+	// 框架信号：replanner 判定完成（BreakLoop）——终稿判定与事件面共用它。
+	if event.Action != nil && event.Action.BreakLoop != nil {
+		h.sawRespond = true
+		return nil
+	}
+	if event.Output == nil || event.Output.MessageOutput == nil {
+		return nil
+	}
+	mv := event.Output.MessageOutput
+	if mv.Message == nil {
+		return nil
+	}
+	// 工具结果消息：回填工具名（配对依据是原生调用 ID）。
+	if mv.Role == schema.Tool {
+		if h.onEvent != nil {
+			h.onEvent(Event{Type: EventToolResult, CallID: mv.Message.ToolCallID,
+				Tool: h.toolCalled[mv.Message.ToolCallID], Text: mv.Message.Content})
+		}
+		return nil
+	}
+	if mv.Role != schema.Assistant {
+		return nil
+	}
+	// 工具调用声明（执行器）：记 id→工具名（回填 tool_result 用）并外发。
+	for _, tc := range mv.Message.ToolCalls {
+		h.toolCalled[tc.ID] = tc.Function.Name
+		if h.onEvent != nil {
+			h.onEvent(Event{Type: EventToolCall, CallID: tc.ID, Tool: tc.Function.Name, Args: tc.Function.Arguments})
+		}
+	}
+	if len(mv.Message.ToolCalls) > 0 {
+		return nil
+	}
+	// 无工具调用的 assistant 正文：终稿候选（口径同既有实现）+ 按产出方分派。
+	content := mv.Message.Content
+	if content == "" {
+		return nil
+	}
+	h.lastAssistant = content // 只缓存：drain 结束后才定稿
+	switch event.AgentName {
+	case planAgentName:
+		h.emit(Event{Type: EventPlan, Text: content})
+	case replanAgentName:
+		// 重规划器：产出修订计划或终稿（respond 信封）。终稿在收尾处按
+		// EventText 外发（一次），这里不重复外发。
+		if !isRespondEnvelope(content) {
+			h.emit(Event{Type: EventReplan, Text: content})
+		}
+	}
+	// 执行器的步骤收束正文：不外发——步骤产出已由工具调用/结果覆盖，
+	// EventText 保持「终稿」单义（与 Run 路径同义）。
+	return nil
+}
+
+// emit 外发事件（回调为空时零行为）。
+func (h *planEventHandler) emit(ev Event) {
+	if h.onEvent != nil {
+		h.onEvent(ev)
+	}
+}
+
+// isRespondEnvelope 判断文本是否是 eino respond 工具的信封（{"response":"..."}）。
+//
+// 判据是「信封键存在」而不是「载荷非空」（与 unwrapRespond 同口径）：空载荷
+// （{"response":""}）同样是信封——否则空终稿会被误判成「修订计划」。
+func isRespondEnvelope(s string) bool {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(s), &envelope); err != nil {
+		return false
+	}
+	_, ok := envelope["response"]
+	return ok
 }
 
 // buildPlanExecute 装配 Planner/Executor/Replanner 并组合成 ADK planexecute。
