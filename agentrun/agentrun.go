@@ -411,7 +411,26 @@ func run(ctx context.Context, cfg Config, query string, onEvent func(Event)) (st
 	}
 	// 预算只算一次：喂给 eino 的与「是否耗尽」判据必须是同一个数，否则
 	// 改一处漏一处就会出现「日志说 12、实际 10」这种自相矛盾（agent#60）。
+	// 预算只算一次：喂给 eino 的与「是否耗尽」判据必须是同一个数，否则
+	// 改一处漏一处就会出现「日志说 12、实际 10」这种自相矛盾（agent#60）。
 	budget := cfg.maxIterations()
+
+	// 双计防线（llm#266）：Config.OnUsage 是**流式专用**的每轮用量出口——它由本包
+	// 在收流后从 ResponseMeta 提取。若宿主同时挂了 llm.NewUsageHandler（eino
+	// callbacks 面板），两路记的是**同一次物理调用**：agentrun 侧从尾帧取 usage，
+	// handler 侧从 eino 的 OnEnd / OnEndWithStreamOutput 取 usage ⇒ 同一笔被记两次
+	// ⇒ token 账单翻倍，且没有任何运行期信号。
+	//
+	// llm 侧已把 Client 私有的防重标记泛化为导出原语 llm.SkipCallbacksUsage
+	//（llm v0.27.3 起）；本包在流式路径且 OnUsage 非空时于 run ctx 打这**同一枚**
+	// 标记 ⇒ NewUsageHandler 认它 ⇒ 同一笔只记一次（防重判据只此一份）。
+	//
+	// ⚠️ 只在**流式路径**打标：Config.OnUsage 按 godoc 是流式专用（非流式路径
+	// 不触发），非流式路径打标会让 callbacks 侧的用量记录被静默吞掉（token 看板
+	// 失明）。⇒ 非流式路径下本包不记账，callbacks 侧照常记。
+	if !cfg.DisableStreaming && cfg.OnUsage != nil {
+		ctx = llm.SkipCallbacksUsage(ctx)
+	}
 
 	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Name:          cfg.Name,
