@@ -2,6 +2,79 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.18.2] — 2026-12-12
+
+### 修复(agentrun)：双计防线接线——流式路径打 llm.SkipCallbacksUsage 标记（#266）
+
+llm 侧已把 Client 私有的防重标记泛化为导出原语 llm.SkipCallbacksUsage
+（llm v0.27.3 起，PR #272）。本 PR 是 agent 侧的**消费方接线**。
+## 问题
+Config.OnUsage 是**流式专用**的每轮用量出口——由本包收流后从 ResponseMeta
+提取。若宿主同时挂了 llm.NewUsageHandler（eino callbacks 面板），两路记的是
+**同一次物理调用**：agentrun 侧从尾帧取 usage、handler 侧从 eino 的
+OnEnd / OnEndWithStreamOutput 取 usage ⇒ 同一笔被记两次 ⇒ token 账单翻倍，
+且没有任何运行期信号。此前这层防线只存在于 llm/usage.go 的注释纪律里
+（「择一装配」），没有任何机制化保证。
+## 改动
+- agentrun/agentrun.go：run() 里在**流式路径**（!cfg.DisableStreaming）且
+  cfg.OnUsage 非空时，于 run ctx 打 llm.SkipCallbacksUsage(ctx)——
+  与 llm 侧 Client 打标落到**同一枚** ctx 标记（usageAccountedCtxKey），
+  防重判据只此一份。
+- agentrun/issue_266_test.go：两条契约用例（见下）。
+⚠️ 只在流式路径打标：Config.OnUsage 按 godoc 是流式专用（非流式路径不触发），
+非流式路径打标会让 callbacks 侧的用量记录被静默吞掉（token 看板失明）。
+## 验收判据（llm#266：标记机制 + 双挂场景不双计）
+① TestRunStreamingUsageNoDoubleCount——流式 + 双挂（OnUsage 与 handler 同时
+   装配）：agentrun 侧记满 2 轮，callbacks 侧一条都不记（同一次物理调用只记一次）。
+② TestRunNonStreamingUsageNotSuppressed——非流式 + 双挂：agentrun 侧 0 轮
+   （OnUsage 流式专用），callbacks 侧**照常记**。② 是①的**正对照**：它证明
+   handler 在本链路里真的会触发（否则①的「0 条」是空断言、什么都证明不了），
+   同时钉住「非流式不得打标」。
+变异自证（判据有牙齿，两次都按预期转红）：
+- 抽掉标记（条件恒假）⇒ ① 红，错误原文「callbacks 侧不得再记同一笔（会双计）:
+  got 2」——handler 确实记了 2 笔，正是真实双计形态；
+- 标记恒真 ⇒ ② 红，错误原文「非流式路径不得打标——callbacks 侧应照常记」。
+## 依赖地板
+go get github.com/oagentkit/llm@v0.27.3 顺带把 textx v0.14.1 → v0.15.0、
+oekit/concurrency v0.46.0 → v0.47.0 一并追平（发版时刻地板时效门禁要求）。
+## 门禁（本地实跑）
+GOWORK=off go build ./... ✅
+GOWORK=off go vet ./... ✅
+GOWORK=off go test -race -count=1 ./... ✅ 8 个包全绿
+gofmt -l . ✅ 空
+
+### 修复(agent)：补齐编排入口的观测面与取消感知（agent#201-#205）
+
+agent#201 agentrun: PlanAndExecute 加 RunOption 事件出口——planner/executor/replanner
+三路产出映射进观测面（新增 plan/replan 两型，执行器走既有词表）；WithRetry 同构支持
+（retryQuery 完整替换 goal），重试留 EventAttemptRetry 痕迹。
+agent#202 msg: DeltaAggregator.Response() 回填已累计 Usage——计量与内容同一出口；
+未上报仍为 nil（Response.Usage 契约不变）。
+agent#203 blackboard: Convene 每轮边界与每位专家前查 ctx.Err()——取消后不再烧满
+MaxRounds 与全部专家调用。
+agent#204 agentrun: 重试等待改 NewTimer+Stop（waitCtx）——ctx 先取消时计时器即刻释放，
+不滞留到自然触发。
+agent#205 msg/agentrun: ToolSpec 增 Mutating 声明字段（nil=未声明）；新增
+IsMutatingSpec（声明优先、词表兜底）与 MutabilityFromSpecs——未声明工具的词表行为
+逐字不变。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.46.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.45.0` | `v0.46.0` |
+| `github.com/oekit/pkg` | `v0.76.0` | `v0.78.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+无站点生成物（该仓不需要）
+
+
 ## [v0.18.1] — 2026-12-11
 
 - 杂务(deps)：依赖地板追到最新——github.com/oagentkit/llm v0.27.2
