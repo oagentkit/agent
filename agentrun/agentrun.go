@@ -454,11 +454,21 @@ func run(ctx context.Context, cfg Config, query string, onEvent func(Event)) (st
 	if len(cfg.ModelOptions) > 0 {
 		runOpts = append(runOpts, adk.WithChatModelOptions(cfg.ModelOptions))
 	}
+	// 取消句柄：ADK 的事件通道是无界的（生产者不阻塞），drain 一旦提前返回错误，
+	// 后台那次 ADK 运行**不会**自己停——它会继续调模型（烧钱）并继续执行工具
+	// （有副作用）。故本次 Query 挂上取消句柄：错误路径上在把错误返回给调用方
+	// **之前**立即叫停它（成功路径不取消：那时迭代器已耗尽，ADK 运行本已结束）。
+	cancelOpt, cancelFn := newRunCancel()
+	runOpts = append(runOpts, cancelOpt)
 	iter := runner.Query(ctx, query, runOpts...)
 
 	h := &reactHandler{ctx: ctx, onEvent: onEvent, onUsage: cfg.OnUsage, toolCalled: map[string]string{}}
 	err = drainEvents(iter, "agent", h.handle)
 	if err != nil {
+		// 先叫停后台运行，再把错误返回出去——调用方拿到错误时后台已经被按住。
+		// 不等（CancelHandle.Wait 是阻塞的，会把调用方挂在这儿）；也不用取消
+		// 错误替换原错误：原错误才是调用方要的诊断信息。
+		cancelFn(adk.WithAgentCancelMode(adk.CancelImmediate))
 		werr := err
 		// 预算耗尽 vs 上游故障：前者是配置配小了，后者是模型/网关/工具故障，重跑
 		// 策略不同（agent#60）。判据是**成因分类**：eino 拒绝预算外的下一次模型

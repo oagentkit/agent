@@ -119,8 +119,11 @@ func planExecuteOnce(ctx context.Context, cfg PlanExecuteConfig, maxSteps int, g
 		return nil, err
 	}
 
+	// 取消句柄：同 Run 路径——ADK 事件通道无界，drain 提前返回错误后后台那次
+	// 运行会继续调模型/跑工具；错误路径上在返回错误之前把它叫停。
+	cancelOpt, cancelFn := newRunCancel()
 	runner := adk.NewRunner(ctx, adk.RunnerConfig{Agent: pe, EnableStreaming: false})
-	iter := runner.Query(ctx, goal)
+	iter := runner.Query(ctx, goal, cancelOpt)
 
 	// 完成判定走框架信号（第十轮落地）：replanner respond 命中时 eino ADK
 	// 发 BreakLoopAction（runLoop 转发上抛、图内唯一发射源）——此前用
@@ -134,6 +137,8 @@ func planExecuteOnce(ctx context.Context, cfg PlanExecuteConfig, maxSteps int, g
 	h := &planEventHandler{onEvent: onEvent, toolCalled: map[string]string{}}
 	err = drainEventsFull(iter, "plan-execute", h.handle)
 	if err != nil {
+		// 先叫停后台 ADK 运行，再把错误返回出去（不等、不替换原错误）。
+		cancelFn(adk.WithAgentCancelMode(adk.CancelImmediate))
 		return nil, err
 	}
 	if !h.sawRespond {
