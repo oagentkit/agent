@@ -54,10 +54,11 @@ func TestResolveAnswerLongestContainsMatch_Issue109(t *testing.T) {
 }
 
 // TestResolveAnswerMultiCharNegation_Issue129 多字否定词（不是/不同意/不可以/
-// 不会/不能/不需要 + 选项词）必须进否定检测——否定判定是整串精确拼接
+// 不会/不能/不需要 + 选项词）必须进否定检测。#129 当时判定是整串精确拼接
 // （a == neg+opt），词表缺多字词时拼接不成立 ⇒ 否定检测落空 ⇒ 第二轮宽松
 // Contains 把**被否定的选项**命中返回：用户答「不同意删除数据库」曾被消解成
-// picked=删除数据库（ok=true），明确拒绝的操作被选中执行（P2）。
+// picked=删除数据库（ok=true），明确拒绝的操作被选中执行（P2）。此后判定改为
+// 「否定词在答案中的位置」（2026-12-11 组件体检的修复），本用例的期望不变。
 func TestResolveAnswerMultiCharNegation_Issue129(t *testing.T) {
 	options := []string{"删除数据库", "保留数据"}
 	fb := "不清楚，全面查"

@@ -224,9 +224,16 @@ func trimSuffixLoop(s string, suffixes []string) string {
 	return s
 }
 
-// negWords 否定前缀词表：答案以这些否定词**直接拼接**选项词时构成该选项的否定
-// 形态（「不是」对「是」、「不同意删除」对「删除」、「没意见」对「意见」、
-// 「not yes」对「yes」、「no thanks」对「thanks」）。
+// negWords 否定词表（中文 + 英文）。两套用法，分工明确：
+//
+//   - **中文否定词**走「出现位置」判定（negWordsCJK + occurrenceNegated）：
+//     否定词覆盖或邻接哪一次选项出现，那一次出现就是被否定的。此前中文否定只认
+//     整串相等（a == neg+opt），任何多余文本都能绕过守卫——「不是第一个」
+//     「我觉得不是删除数据库」都被解析成肯定，用户明确拒绝的操作反而被选中执行。
+//   - **英文否定词**保持整串拼接判定（agent#146 的既有契约不变）：strip 只做
+//     ToLower + 删空格，单词边界在 strip 后已不可见（"do not delete" →
+//     "donotdelete"，"not" 已不在词首），按位置判定会把 "another delete" 里的
+//     "no" 误读成否定词 ⇒ 英文维持「否定词 + 选项词」整串形态。
 //
 // 单字与常见**多字**形态都必须在表内（agent#129）：判定是逐词精确拼接
 // （a == neg+opt），缺词时拼接不成立 ⇒ 否定检测落空 ⇒ 第二轮宽松 Contains
@@ -243,7 +250,7 @@ var negWords = []string{
 	// 多字否定（agent#129 缺口补齐）：不是/不会/不能/不可以/不同意/不需要 这类
 	// 多字词若不在表内，「多字否定词 + 选项词」的整串拼接对任何单字词都不成立。
 	"不要", "不用", "没有", "不是", "不会", "不能", "不可以",
-	"不同意", "不需要", "不支持", "不许", "不准", "不让", "未曾",
+	"不同意", "不需要", "不支持", "不许", "不准", "不让", "未曾", "并非",
 	// 英文否定（agent#146）：not yes / no thanks / never yes / don't yes …
 	"not", "no", "never",
 	"dont", "don't", "doesnt", "doesn't", "didnt", "didn't",
@@ -253,20 +260,198 @@ var negWords = []string{
 	"aint", "ain't",
 }
 
-// isNegatedForm 报告 a（已 strip）是否为否定词直接拼接 opt（已 strip）的否定形态
-// （a == neg+opt，对词表逐词独立判定，与词序/词长无关）。真实覆盖范围：
-//   - 表内否定词（中英单字 + 多字形态）与选项词的**整串精确拼接**——「不是删除
-//     数据库」对「删除数据库」（agent#129：多字词缺表时拼接落空，被 Contains
-//     误命中）、「notyes」对「yes」（agent#146：纯中文词表让英文否定整体缺席）；
-//   - 「我觉得不是删除数据库」这类**前置填充的松散否定不在范围**——那是宽松
-//     Contains 容错的既有边界，不是本函数的缺口。
-func isNegatedForm(a, opt string) bool {
-	for _, neg := range negWords {
-		if a == neg+opt {
+// negWordsCJK 中文否定词子表：**位置判定**专用（indexNegations 扫的就是它）。
+// 英文词刻意不在表内——见 negWords 的分工说明（strip 后单词边界不可见）。
+var negWordsCJK = []string{
+	"不", "没", "别", "非", "无", "莫", "勿", "未",
+	"不要", "不用", "没有", "不是", "不会", "不能", "不可以",
+	"不同意", "不需要", "不支持", "不许", "不准", "不让", "未曾", "并非",
+}
+
+// negSpan 否定词在答案中的出现区间 [start, end)，word 为否定词原文。
+type negSpan struct {
+	start, end int
+	word       string
+}
+
+// clauseBreakers 子句终止符：否定作用域不越过句读——「不删库，保留数据」里
+// 「不」的作用域到逗号为止，逗号后的「保留数据」不受它影响。
+const clauseBreakers = "，,。.、；;！!？?：:\n"
+
+// indexNegations 扫出答案中全部**中文**否定词的出现区间。同一位置取**最长**
+// 否定词（「不同意」不被拆成「不」，「并不是」不被拆成「不是」）。
+func indexNegations(a string) []negSpan {
+	var spans []negSpan
+	for i := 0; i < len(a); {
+		best, bestWord := 0, ""
+		for _, neg := range negWordsCJK {
+			if len(neg) > best && strings.HasPrefix(a[i:], neg) {
+				best, bestWord = len(neg), neg
+			}
+		}
+		if best > 0 {
+			spans = append(spans, negSpan{start: i, end: i + best, word: bestWord})
+			i += best
+			continue
+		}
+		i++
+	}
+	return spans
+}
+
+// clauseEnd 返回 s 中自 from 起的当前子句结束下标（遇句读即止，否则到串尾）。
+func clauseEnd(s string, from int) int {
+	if i := strings.IndexAny(s[from:], clauseBreakers); i >= 0 {
+		return from + i
+	}
+	return len(s)
+}
+
+// findAll 返回 sub 在 s 中全部出现的起始下标。
+func findAll(s, sub string) []int {
+	if sub == "" {
+		return nil
+	}
+	var out []int
+	for i := 0; i+len(sub) <= len(s); {
+		j := strings.Index(s[i:], sub)
+		if j < 0 {
+			break
+		}
+		out = append(out, i+j)
+		i += j + 1
+	}
+	return out
+}
+
+// occurrenceNegated 报告答案 a 中位于 start 的选项出现 opt 是否被否定。
+//
+// 三条规则与选项匹配共用同一套「出现位置」视图：
+//  1. 重叠：否定词覆盖该出现的首字符——「不是X」「不同意X」「不可以X」
+//     （否定词与选项词相邻、部分重叠都命中）；
+//  2. 前向作用域：否定词之后、同一子句内的出现——「不删除数据库」
+//     「我觉得不是删除数据库」（前置填充的松散否定同样命中）；
+//  3. 后向相邻：否定词紧接该出现之后——「删除数据库不行」（顺序变化）。
+//
+// 例外：否定词若落在选项**自身文本**里且就是它的前缀（「不可以」里的「不」、
+// 「不确定」里的「不」），这次出现就是选项的否定形态本身，算肯定命中而不是被否定。
+func occurrenceNegated(a string, start int, opt string, spans []negSpan) bool {
+	end := start + len(opt)
+	for _, s := range spans {
+		// 否定词是选项文本的**前缀** ⇒ 这次出现是选项的否定形态本身
+		//（「不确定」之于「确定」、「不可以」之于「可以」），算肯定命中。
+		// 例外：否定词**紧接**这次出现之前（s.end == start）时，它是对该选项的
+		// 否定（「不不可以」=「不」+「不可以」），不是选项自身的前缀。
+		if s.start <= start && s.end != start && strings.HasPrefix(opt, s.word) {
+			continue
+		}
+		switch {
+		case s.start <= start && start < s.end:
+			// 规则 1：否定词覆盖出现首字符
+			return true
+		case start >= s.end && start < clauseEnd(a, s.start):
+			// 规则 2：否定词之后、同一子句内
+			return true
+		case s.start == end:
+			// 规则 3：否定词紧接出现之后
 			return true
 		}
 	}
 	return false
+}
+
+// negFormWord 报告 t 是否为 r 的**否定形态**——t 恰是「否定词 + r」，并给出
+// 所用的否定词（「无意见」是「意见」的否定形态，「不同意」是「同意」的否定形态）。
+//
+// 口径用「否定词 + r」的整串形态而不是「剥掉否定词后的余文」：多字否定词本身
+// 就可能是 r 的否定前缀（「不同意」= 不 + 同意），按余文剥会把基词算空。
+func negFormWord(t, r string) (string, bool) {
+	for _, neg := range negWords {
+		if t == neg+r {
+			return neg, true
+		}
+	}
+	return "", false
+}
+
+// negatedFormOf 报告 t 是否为 r 的否定形态（negFormWord 的布尔版）。
+func negatedFormOf(t, r string) bool {
+	_, ok := negFormWord(t, r)
+	return ok
+}
+
+// flipRejected 报告「被否定选项 r 的另一面 t」是否同样应被否决。
+//
+// 口径：r 与 t 互为子串时（r 是 t 的前缀 ⇒ 同一动作的粗细两种说法，如
+// {删除数据库,删除}）用户的否定同样覆盖 t ⇒ 不得翻转到 t。唯一例外：t 恰是
+// 「否定词 + r」（如 r=「意见」、t=「无意见」）——那正是用户所指的那一面
+// （既有语义：「没意见」在 {意见,无意见} 里就是选「无意见」）。
+func flipRejected(r, t string) bool {
+	if r == t {
+		return true
+	}
+	if !strings.Contains(t, r) && !strings.Contains(r, t) {
+		return false
+	}
+	if negatedFormOf(t, r) {
+		return false
+	}
+	return true
+}
+
+// optionOccurrence 选项词在答案中的一次出现。
+type optionOccurrence struct {
+	optIdx  int
+	start   int
+	length  int
+	runeLen int
+	negated bool
+}
+
+// dropDominated 去掉被别的选项出现**完全包含**的出现：长选项消费了短选项的
+// 文本，短选项不再独立计数——「我不同意」时「不同意」的出现包含「同意」的
+// 出现，后者不再被另算一次否定（否则「不同意」会同时命中两个选项）。
+func dropDominated(occs []optionOccurrence) []optionOccurrence {
+	out := make([]optionOccurrence, 0, len(occs))
+	for i, o := range occs {
+		dominated := false
+		for j, p := range occs {
+			if i == j || p.optIdx == o.optIdx {
+				continue
+			}
+			if p.start <= o.start && p.start+p.length >= o.start+o.length &&
+				(p.start < o.start || p.start+p.length > o.start+o.length) {
+				dominated = true
+				break
+			}
+		}
+		if !dominated {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+// dropIncidental 去掉落在**附带命中区**里的出现：否定词自身的文本（"not yes" 的
+// "not" 里就藏着 "no"）不是对其它选项的肯定表态，只是否定构式的副产品。
+func dropIncidental(occs []optionOccurrence, zones []negSpan) []optionOccurrence {
+	if len(zones) == 0 {
+		return occs
+	}
+	out := make([]optionOccurrence, 0, len(occs))
+	for _, o := range occs {
+		incidental := false
+		for _, z := range zones {
+			if o.start >= z.start && o.start < z.end {
+				incidental = true
+				break
+			}
+		}
+		if !incidental {
+			out = append(out, o)
+		}
+	}
+	return out
 }
 
 // ResolveAnswer 澄清回答消解：序数指代（1-based 对 options 序，越界=放弃）→ 选项词
@@ -307,36 +492,90 @@ func ResolveAnswer(options []string, fallback, answer string) (picked string, is
 			return o, false, true
 		}
 	}
-	// 第二轮：宽松 Contains；否定前缀形态（「不是」「不同意」「不可以」……）的
-	// 选项被否决，不经子串命中。negIdx/negCount 记录被否决的选项供二元翻转。
-	// 取**最长**命中而非声明序首个（oagentkit/agent#109）：泛词在前是本包
-	// 推荐的声明序（specific 词条须声明在泛词之前），「请删除数据库」曾按
-	// 声明序命中先声明的「删除」——精确轮修掉的截胡形态在带前缀的回答里
-	// 复发。全部命中后取最长（否定判定照旧对最终候选做）。
-	negIdx, negCount := -1, 0
-	best := -1
+	// 第二轮：出现位置视图。逐选项找全部出现，逐次出现判定肯定/否定——否定判定
+	// 与选项匹配看的是同一批出现位置，两套口径不再打架。
+	spans := indexNegations(a)
+	var occs []optionOccurrence
 	for i, so := range stripped {
-		if so == "" || !strings.Contains(a, so) {
+		if so == "" {
 			continue
 		}
-		if isNegatedForm(a, so) {
-			if negCount == 0 {
+		for _, q := range findAll(a, so) {
+			occs = append(occs, optionOccurrence{
+				optIdx:  i,
+				start:   q,
+				length:  len(so),
+				runeLen: utf8.RuneCountInString(so),
+				negated: occurrenceNegated(a, q, so, spans),
+			})
+		}
+	}
+	// 「否定词 + 选项词」整串形态（英文 agent#146 的既有口径，中文的邻接形态同样
+	// 命中）：答案恰是「否定词 + 选项词」时该选项被否定。否定词自身的文本区是
+	// **附带命中区**——落在其中的其它选项出现是否定构式的副产品（"not yes" 里的
+	// "no"），不构成肯定线索。
+	negOpt := map[int]bool{}
+	var incidental []negSpan
+	for i, so := range stripped {
+		if so == "" {
+			continue
+		}
+		if neg, ok := negFormWord(a, so); ok {
+			negOpt[i] = true
+			incidental = append(incidental, negSpan{start: 0, end: len(neg), word: neg})
+		}
+	}
+	// 长选项消费短选项：被别的选项出现完全包含的出现不再独立计数（「我不同意」时
+	// 「同意」不再另算一次否定）。
+	occs = dropDominated(occs)
+	occs = dropIncidental(occs, incidental)
+	posOpt := map[int]bool{}
+	posLen := map[int]int{}
+	for _, o := range occs {
+		if o.negated {
+			negOpt[o.optIdx] = true
+			continue
+		}
+		posOpt[o.optIdx] = true
+		if o.runeLen > posLen[o.optIdx] {
+			posLen[o.optIdx] = o.runeLen
+		}
+	}
+	// 候选 = 被肯定命中、且没有任何一次出现被否定的选项（同一选项既肯定又否定
+	// ⇒ 不可选：用户对它的态度自相矛盾）。
+	var cand []int
+	for i := range options {
+		if posOpt[i] && !negOpt[i] {
+			cand = append(cand, i)
+		}
+	}
+	switch {
+	case len(negOpt) > 0 && len(cand) > 0:
+		// 否定与肯定线索并存 ⇒ 歧义 ⇒ 放弃（落到底部的逃生/放弃路径，不猜）。
+	case len(cand) > 0:
+		// 全是肯定命中：取最长命中而非声明序首个（oagentkit/agent#109）——泛词在前
+		// 是本包推荐的声明序，「请删除数据库」曾按声明序命中先声明的「删除」。
+		best := cand[0]
+		for _, i := range cand[1:] {
+			if posLen[i] > posLen[best] {
+				best = i
+			}
+		}
+		return options[best], false, true
+	case len(negOpt) == 1 && len(options) == 2:
+		// 二元否定翻转：恰有一个选项被否定 ⇒ 答案指向另一个。绝不返回用户明确
+		// 拒绝的选项：另一选项若与被否定的选项互为子串（同一动作的粗细两种说法），
+		// 按放弃处置。
+		negIdx := -1
+		for i := range options {
+			if negOpt[i] {
 				negIdx = i
 			}
-			negCount++
-			continue
 		}
-		if best < 0 || utf8.RuneCountInString(so) > utf8.RuneCountInString(stripped[best]) {
-			best = i
+		other := 1 - negIdx
+		if stripped[other] != "" && !flipRejected(stripped[negIdx], stripped[other]) {
+			return options[other], false, true
 		}
-	}
-	if best >= 0 {
-		return options[best], false, true
-	}
-	// 二元否定翻转：恰有两个选项且恰好一个被否定形态否决时，答案指向另一个；
-	// 多个选项同被否定（歧义）或选项数 ≠2 时不翻转。
-	if negCount == 1 && len(options) == 2 {
-		return options[1-negIdx], false, true
 	}
 	fb := strip(fallback)
 	if fb != "" {
