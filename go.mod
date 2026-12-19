@@ -7,7 +7,7 @@ require (
 	github.com/cloudwego/eino-ext/components/model/openai v0.1.13
 	github.com/oagentkit/llm v0.27.4
 	github.com/oagentkit/textx v0.16.0
-	github.com/oekit/pkg v0.83.0
+	github.com/oekit/pkg v0.84.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
