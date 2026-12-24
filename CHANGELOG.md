@@ -2,6 +2,21 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.19.1] — 2026-12-24
+
+### 重构(agentrun)：工具结果事件改读消息自带 ToolName——删两份 id→name 回填 map
+
+eino 的 ToolsNode（compose/tool_node.go）与 adk 工具包装（wrappers.go）在
+构造 tool 结果消息时恒填 schema.WithToolName（含 UnknownToolsHandler 兜底
+路径）——reactHandler 与 planEventHandler 此前各自维护 toolCalled map
+（assistant 声明到达时记、tool 结果到达时查表回填），纯手搓上游已有能力：
+两份状态、两条回填循环，且流式窗口内依赖 assistant 声明先到。改为直接读
+mv.Message.ToolName：删约 14 行状态与代码，事件语义增量=流式下 tool 事件
+不再依赖声明先到。既有事件配对测试全量通过（工具名从桩模型经真实
+ToolsNode 填充，钉住了上游行为）。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oagentkit/llm v0.28.0
+
 ## [v0.19.0] — 2026-12-24
 
 ### 修复(agentrun)：PlanAndExecute 重试接上副作用守卫与限流退避门控
@@ -175,13 +190,10 @@ oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落�
 与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
 只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
 无站点生成物（该仓不需要）
-<<<<<<< HEAD
-=======
 * docs(changelog): 重刷待发版段——纳入本次地板 bump
 由 bump_dep_floors.py 自动重刷（matrix-tools#350）。
 本提交**只**改 CHANGELOG.md——生成器按「实际改了哪些文件」剔除零信息量
 提交，混入别的文件会让该判据失效。
->>>>>>> origin/main
 
 - 杂务(changelog)：预写 v0.19.0 待发版段
 
@@ -436,7 +448,6 @@ pkg v0.42.0 的 parseRetryAfter 对 >5min 建议返回 0（防 int64 溢出）�
 （agent#91）保留为纵深防御，注释同步。
 
 
-- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.89.1
 ## [v0.18.3] — 2026-12-12
 
 - 杂务(deps)：依赖地板追到最新——github.com/oagentkit/llm v0.27.4
