@@ -216,7 +216,7 @@ const (
 // 终稿判定口径与既有实现**逐字一致**（计划 JSON / 步骤收束正文 / respond 信封
 // 都经 lastAssistant 这一个口子，末条为准）——本次只加事件出口，不改判定。
 type planEventHandler struct {
-	onEvent    func(Event)
+	onEvent func(Event)
 	// lastAssistant 末条「assistant 且无工具调用且正文非空」的消息正文（终稿候选）。
 	lastAssistant string
 	// sawRespond 是否收到框架的 BreakLoop 信号（replanner 判定完成）。

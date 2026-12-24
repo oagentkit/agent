@@ -618,11 +618,11 @@ func salvageSection(reasoning string) string {
 
 // reactHandler ReAct 事件流消费：工具声明/结果/思考/最终答复分路派发。
 type reactHandler struct {
-	ctx        context.Context
-	onEvent    func(Event)
-	onUsage    func(context.Context, Usage)
-	finalText  string
-	sawFinal   bool
+	ctx       context.Context
+	onEvent   func(Event)
+	onUsage   func(context.Context, Usage)
+	finalText string
+	sawFinal  bool
 	// lastReasoning 最后一轮 assistant 消息的思考片段（终稿缺失救回的数据源：
 	// FinalMissingError 携带它供重试侧附档，见 salvageSection）。
 	lastReasoning string
