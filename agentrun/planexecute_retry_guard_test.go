@@ -134,8 +134,8 @@ func TestPlanAndExecuteRetryNonMutatingExempt(t *testing.T) {
 
 	_, err := PlanAndExecute(context.Background(), PlanExecuteConfig{
 		Planner: planner, Replanner: replanner, Executor: executor, MaxSteps: 3,
-		Tools:             []tool.BaseTool{newSendReportTool(t, &calls)},
-		NonMutatingTools:  map[string]bool{"send_report": true},
+		Tools:            []tool.BaseTool{newSendReportTool(t, &calls)},
+		NonMutatingTools: map[string]bool{"send_report": true},
 	}, "目标", WithRetry("重试目标"), WithOnEvent(func(Event) {}))
 	if isMutationSkipErr(err) {
 		t.Fatalf("豁免集内工具不应触发守卫：err = %v", err)
