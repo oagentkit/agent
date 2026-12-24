@@ -43,6 +43,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 
 	"github.com/oagentkit/llm"
+	"github.com/oagentkit/llm/port"
 )
 
 // 默认迭代上限（**模型调用次数**，含终稿轮；防失控循环）。
@@ -175,6 +176,34 @@ type Config struct {
 	// 端点特定的扩展字段需调用侧自觉仅对认得它的档位设置（多数 OpenAI 兼容网关忽略
 	// 未知字段，严格网关可能 400）。
 	ModelOptions []model.Option
+	// ModelRetryConfig eino ADK ChatModel 调用级重试配置（可选，nil=不启用，agent#235）。
+	// 由 ADK 在每次模型调用内部消费完整流副本判 mid-stream 错误后重试/切换，
+	// 补上 llm 装饰器（RateLimitRetryModel 只在建流前重试）结构性做不到的
+	// 「流中失败恢复」；WillRetryError 事件映射为 EventAttemptRetry。
+	//
+	// 与 llm.WithRateLimitRetry 装饰器互斥（Validate 构造期拒绝）：双层重试
+	// 会对同一次失败做两层退避/计数，重试次数与观测双计。
+	//
+	// BackoffFunc 口径注入：用 NewModelRetryBackoffFunc(curve) 把
+	// llm/port.BackoffCurve 平移为 adk 的 BackoffFunc（attempt 1 基）。
+	ModelRetryConfig *adk.ModelRetryConfig
+	// ModelFailoverConfig eino ADK 模型级 failover 配置（可选，nil=不启用，
+	// agent#235）——每次模型调用先试 lastSuccessModel，失败按 ShouldFailover
+	// 判定并调 GetFailoverModel 切备模型，带 lastSuccessModel 粘滞。
+	//
+	// 与 llm.NewFailoverModel 装饰器互斥（Validate 构造期拒绝，防双层切换双计）。
+	// 注意：retry 与 failover 可同时配置，此时 ShouldFailover 收到的 outputErr
+	// 可能是 *adk.RetryExhaustedError（原错误经其 LastErr 取）。
+	ModelFailoverConfig *adk.ModelFailoverConfig[*schema.Message]
+}
+
+// NewModelRetryBackoffFunc 把 llm/port.BackoffCurve 平移为 eino adk
+// ModelRetryConfig.BackoffFunc 口径（ctx 不用、attempt 1 基）——ADK 调模型
+// 级重试与 llm 根包退避曲线共用同一套曲线实现（指数 + 单边向上抖动 + 软封顶）。
+func NewModelRetryBackoffFunc(curve port.BackoffCurve) func(context.Context, int) time.Duration {
+	return func(_ context.Context, attempt int) time.Duration {
+		return curve.Delay(attempt)
+	}
 }
 
 // Usage 单轮 LLM 调用用量（流式 OnUsage 回调载荷；字段与 eino TokenUsage 同义）。
@@ -249,6 +278,26 @@ func (c Config) Validate() error {
 	// 任务的终稿调用必然撞上限（agent#60 实弹形态）。这是本包唯一的装配期入口
 	// （run 第一行调用），在此直接拒绝比运行期报「模型没产出终稿」便宜得多。
 	// 未配工具时 1 是合法配置（一次调用即终稿），不在此列。
+	// 双层重试/切换门控（agent#235）：ADK 内置 ModelRetryConfig/ModelFailoverConfig
+	// 与 llm 装饰器（RateLimitRetryModel/FailoverModel）叠在同一模型上时，同一次
+	// 失败会被两层各自退避/切换并各自计数 ⇒ 重试次数与事件双计。构造期直接拒绝，
+	// 二者只能选其一。
+	if c.ModelRetryConfig != nil {
+		if _, ok := c.Model.(*llm.RateLimitRetryModel); ok {
+			return fmt.Errorf("agentrun: ModelRetryConfig 与 llm RateLimitRetryModel 装饰器只能选其一（双层重试会双计退避与次数，agent#235）——去掉 WithRateLimitRetry 或清空 ModelRetryConfig")
+		}
+	}
+	if c.ModelFailoverConfig != nil {
+		if _, ok := c.Model.(*llm.FailoverModel); ok {
+			return fmt.Errorf("agentrun: ModelFailoverConfig 与 llm FailoverModel 装饰器只能选其一（双层切换会双计，agent#235）——传未装饰的主模型或清空 ModelFailoverConfig")
+		}
+		if c.ModelFailoverConfig.ShouldFailover == nil {
+			return fmt.Errorf("agentrun: ModelFailoverConfig.ShouldFailover 不能为空（eino ADK 要求）")
+		}
+		if c.ModelFailoverConfig.GetFailoverModel == nil {
+			return fmt.Errorf("agentrun: ModelFailoverConfig.GetFailoverModel 不能为空（eino ADK 要求）")
+		}
+	}
 	if c.MaxIterations > 0 && c.MaxIterations < MinIterationsForToolRound &&
 		(len(c.Tools) > 0 || c.ToolsFactory != nil) {
 		return fmt.Errorf("agentrun: MaxIterations=%d 小于 MinIterationsForToolRound=%d——配置了工具时「工具轮 + 终稿」至少需要 %d 次模型调用，当前预算在工具轮之后的终稿调用处必然耗尽（agent#60）",
@@ -433,11 +482,13 @@ func run(ctx context.Context, cfg Config, query string, onEvent func(Event)) (st
 	}
 
 	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
-		Name:          cfg.Name,
-		Description:   cfg.Description,
-		Instruction:   cfg.Instruction,
-		Model:         cfg.Model,
-		MaxIterations: budget,
+		Name:                cfg.Name,
+		Description:         cfg.Description,
+		Instruction:         cfg.Instruction,
+		Model:               cfg.Model,
+		MaxIterations:       budget,
+		ModelRetryConfig:    cfg.ModelRetryConfig,
+		ModelFailoverConfig: cfg.ModelFailoverConfig,
 		ToolsConfig: adk.ToolsConfig{
 			ToolsNodeConfig: compose.ToolsNodeConfig{
 				Tools:               tools,
@@ -686,6 +737,18 @@ func (h *reactHandler) streamDeltas(mv *adk.MessageVariant) (*schema.Message, er
 			break
 		}
 		if err != nil {
+			// ADK 内置 retry/failover（agent#235）：被拒绝/失败的尝试在事件副本流
+			// 尾部以 *adk.WillRetryError 收口（流中错误有 ErrStr/RetryAttempt，
+			// ShouldRetry 质量拒绝则经 WithOnEOF 注入）。这不是终态错误——下一轮
+			// 尝试的新事件随后到达。此处只映射为 EventAttemptRetry 观测事件并
+			// 丢弃本次尝试的残缺消息（返回 nil 消息 ⇒ handle 跳过，不计 modelCalls）。
+			var willRetry *adk.WillRetryError
+			if errors.As(err, &willRetry) {
+				if h.onEvent != nil {
+					h.onEvent(Event{Type: EventAttemptRetry, Text: fmt.Sprintf("模型调用尝试 #%d 被拒绝/失败，将重试或切换: %s", willRetry.RetryAttempt, willRetry.ErrStr)})
+				}
+				return nil, nil
+			}
 			return nil, fmt.Errorf("agentrun: 流式消息接收失败: %w", err)
 		}
 		if chunk == nil {
