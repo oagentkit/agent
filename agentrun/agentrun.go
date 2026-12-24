@@ -462,7 +462,7 @@ func run(ctx context.Context, cfg Config, query string, onEvent func(Event)) (st
 	runOpts = append(runOpts, cancelOpt)
 	iter := runner.Query(ctx, query, runOpts...)
 
-	h := &reactHandler{ctx: ctx, onEvent: onEvent, onUsage: cfg.OnUsage, toolCalled: map[string]string{}}
+	h := &reactHandler{ctx: ctx, onEvent: onEvent, onUsage: cfg.OnUsage}
 	err = drainEvents(iter, "agent", h.handle)
 	if err != nil {
 		// 先叫停后台运行，再把错误返回出去——调用方拿到错误时后台已经被按住。
@@ -570,7 +570,6 @@ type reactHandler struct {
 	ctx        context.Context
 	onEvent    func(Event)
 	onUsage    func(context.Context, Usage)
-	toolCalled map[string]string // tool_call id → 工具名（回填 tool_result）
 	finalText  string
 	sawFinal   bool
 	// lastReasoning 最后一轮 assistant 消息的思考片段（终稿缺失救回的数据源：
@@ -619,14 +618,15 @@ func (h *reactHandler) handle(mv *adk.MessageVariant) error {
 	if mv.Message == nil {
 		return nil
 	}
-	for _, tc := range mv.Message.ToolCalls {
-		h.toolCalled[tc.ID] = tc.Function.Name
-	}
-	// 工具结果消息：回填 tool_result 事件（观测/进度展示需要工具返回）
+	// 工具结果消息：外发 tool_result 事件（观测/进度展示需要工具返回）。
+	// 工具名直接读消息自带的 ToolName——eino 的 ToolsNode 与 adk 工具包装
+	// 在构造 tool 结果消息时恒填 schema.WithToolName（含 UnknownToolsHandler
+	// 兜底路径），不再自维护 id→name 回填 map（此前两 handler 各一份，
+	// 流式窗口内还依赖 assistant 声明先到）。
 	if mv.Role == schema.Tool {
 		if h.onEvent != nil {
 			h.onEvent(Event{Type: EventToolResult, CallID: mv.Message.ToolCallID,
-				Tool: h.toolCalled[mv.Message.ToolCallID], Text: mv.Message.Content})
+				Tool: mv.Message.ToolName, Text: mv.Message.Content})
 		}
 		return nil
 	}
