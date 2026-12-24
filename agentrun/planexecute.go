@@ -20,6 +20,8 @@ import (
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
+
+	"github.com/oagentkit/llm"
 )
 
 // PlanExecuteConfig Plan-and-Execute 运行配置。
@@ -46,6 +48,18 @@ type PlanExecuteConfig struct {
 	// 模型调用不存在的工具时由它接管，返回的字符串作为该次调用的结果回给模型。
 	// nil/空=零行为（存量路径不变：eino 侧未设时直接报错）。
 	UnknownToolsHandler func(ctx context.Context, name, input string) (string, error)
+	// RetryAfterMutation 变更类工具已执行后仍允许整体重试（语义与 Config.RetryAfterMutation
+	// 一致；默认 false=守卫生效：首轮调过变更类工具后失败不再整程重跑——计划重来
+	// 一遍会重复执行首轮已真机生效的变更类工具，重复副作用风险，如实上抛交调用方
+	// 降级）。只读/幂等工具场景可置 true 恢复无条件重试。
+	RetryAfterMutation bool
+	// NonMutatingTools 工具名豁免集（语义与 Config.NonMutatingTools 一致）：表内
+	// 工具即使命中动词段启发式也不计变更类。nil/空=零行为（纯启发式）。
+	NonMutatingTools map[string]bool
+	// MutabilityClassifier 显式变更性判定（语义与 Config.MutabilityClassifier 一致；
+	// nil=不启用）：非空时整体接管 IsMutatingTool 启发式与 NonMutatingTools 豁免集
+	// ——返回 true 计变更类。
+	MutabilityClassifier func(name string) bool
 	// MaxSteps "执行-重规划"循环上限（默认 10）。
 	MaxSteps int
 	// PlannerInstruction 追加给规划器的约束/背景（可空；经输入整形注入，
@@ -65,7 +79,8 @@ type PlanExecuteResult struct {
 // 事件出口（agent#201）：opts 与 Run 入口同构（WithOnEvent 过程事件 / WithRetry
 // 失败回喂重试一次）。P&E 是同包第二编排入口，此前**零事件出口**——长链路任务
 // （默认 MaxSteps=10，每步 planner+executor+replanner 多次模型调用）跑几分钟
-// 宿主看不到任何进度信号，也接不上 SideEffectTracker（它依赖事件里的工具调用）。
+// 宿主看不到任何进度信号；事件出口就绪后，重试路径才接得上 SideEffectTracker
+// （它依赖事件里的工具调用）。
 //
 // 事件映射（新增 plan/replan 两型，执行器走既有词表）：
 //
@@ -82,7 +97,12 @@ type PlanExecuteResult struct {
 // 同口径（经 llm 的 callbacks 计量面采集）；Run 式的 Config.OnUsage 是**流式专用**
 // （流式下 callbacks 拿不到 usage），对本入口不适用。
 //
-// WithRetry 语义与 Run 一致：retryQuery **完整替换** goal（不是追加）。
+// WithRetry 语义与 Run 一致：retryQuery **完整替换** goal（不是追加）；
+// 副作用守卫与限流退避门控同 runWithRetry——首轮已调用变更类工具（判定输入
+// 经 NonMutatingTools/MutabilityClassifier 校正）后不整程重跑，除非
+// RetryAfterMutation=true；429 的 Retry-After 建议仅限流失败采信（超钳制
+// 不重跑）。与 Run 的一处刻意差异：无「思考救回」——P&E 的错误形态
+// （planner/executor/replanner 裸 error）不携带末轮思考，无从救回。
 func PlanAndExecute(ctx context.Context, cfg PlanExecuteConfig, goal string, opts ...RunOption) (*PlanExecuteResult, error) {
 	var o runOpts
 	for _, opt := range opts {
@@ -93,8 +113,31 @@ func PlanAndExecute(ctx context.Context, cfg PlanExecuteConfig, goal string, opt
 	}
 	maxSteps := maxStepsOr(cfg.MaxSteps)
 
-	res, err := planExecuteOnce(ctx, cfg, maxSteps, goal, o.onEvent)
+	// Retry-After sink（与 runWithRetry 同口径）：传输层捕获 429 服务端建议供
+	// 重跑前的等待决策；sink 不随尝试清除，门控归下面的重试分支。
+	ctx = llm.WithRetryAfterSink(ctx)
+	// 副作用守卫（与 runWithMeta 同机制）：首轮事件经 tracker 观测，重跑前判
+	// 「首轮已调过变更类工具」——否则计划重来一遍会把首轮已真机生效的变更类
+	// 工具整程重放（邮件重发/部署重跑）。
+	tracker := SideEffectTracker{exempt: cfg.NonMutatingTools, classifier: cfg.MutabilityClassifier}
+	res, err := planExecuteOnce(ctx, cfg, maxSteps, goal, tracker.Wrap(o.onEvent))
 	if err != nil && o.retryQuery != "" {
+		if t := tracker.MutatingTool(); t != "" && !cfg.RetryAfterMutation {
+			return nil, mutationSkipErr(t, err)
+		}
+		// 服务端退避建议优先（与 runWithRetry 同门控同钳制）：仅限流失败采信，
+		// 超钳制（>5min）返回首轮错误交调用方/failover 处置，不原地白等。
+		if llm.IsRateLimitError(err) {
+			if hint := llm.RetryAfterFrom(ctx); hint > 0 {
+				if wait := llm.SelectRetryDelay(0, hint); wait > 0 {
+					if werr := waitCtx(ctx, wait); werr != nil {
+						return nil, werr
+					}
+				} else {
+					return nil, err
+				}
+			}
+		}
 		// 失败回喂重试：整程重跑（计划重来一遍），retryQuery 完整替换 goal。
 		// 留痕事件与 Run 同型（EventAttemptRetry）——时间线上不出现「两段近似
 		// 重复的环节」而无解释。
