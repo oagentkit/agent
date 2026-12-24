@@ -101,6 +101,8 @@ type Config struct {
 	Model model.BaseChatModel
 	// Tools 工具表（建议经 toolprior.Table.Ordered(ctx) 产出）。
 	// 与 ToolsFactory 二选一；两者都设置时 ToolsFactory 优先。
+	// 工具可在执行中调 adk.SetToolReturnDirectly(ctx)（eino v0.9.24+）请求
+	// 「本次结果直接作为终稿」——结果原文不经模型总结即 Run 返回值。
 	Tools []tool.BaseTool
 	// ToolsFactory 工具表工厂：每次 run 调用新建一份工具表。
 	// WithRetry 场景建议设置——工具表含 toolprior.LimitCalls 等
@@ -535,6 +537,18 @@ func run(ctx context.Context, cfg Config, query string, onEvent func(Event)) (st
 		// 数据源不限于「终稿缺失」形态（迭代耗尽时分析往往已大部分完成）。
 		return "", &runError{err: werr, lastReasoning: h.lastReasoning}
 	}
+	// 直接返回形态采纳（eino v0.9.24 adk.SetToolReturnDirectly）：干净结束
+	// 且末条消息为 tool 结果 ⇒ 工具请求了「结果直接作为终稿」。结果原文即
+	// 终稿（不经模型总结）；空结果按空终稿口径走 finalMissingError(true)。
+	// 判据成立的排他性：正常流程 tool 之后必有下一轮模型调用（assistant
+	// 终稿或调用失败/迭代耗尽走错误路径），不会以「末条=tool 消息」干净收场。
+	if !h.sawFinal && h.lastToolText != "" {
+		h.sawFinal = true
+		h.finalText = h.lastToolText
+		if h.onEvent != nil {
+			h.onEvent(Event{Type: EventText, Text: h.finalText})
+		}
+	}
 	if !h.sawFinal {
 		return "", h.finalMissingError(false)
 	}
@@ -626,6 +640,12 @@ type reactHandler struct {
 	// lastReasoning 最后一轮 assistant 消息的思考片段（终稿缺失救回的数据源：
 	// FinalMissingError 携带它供重试侧附档，见 salvageSection）。
 	lastReasoning string
+	// lastToolText 最后一条 tool 结果消息的原文——直接返回形态
+	// （adk.SetToolReturnDirectly，eino v0.9.24+）的终稿数据源：工具执行中
+	// 请求直接返回时，运行在工具结果后自然终止，终稿=结果原文（不经模型
+	// 总结）。正常流程 tool 之后必有下一轮模型调用（assistant 终稿或错误
+	// 路径），干净结束 + 末条为 tool 消息 ⇒ 直接返回形态的唯一判据。
+	lastToolText string
 	// modelCalls 收到的 assistant 消息数 = 模型调用次数（一轮生成一条）。
 	// MaxIterations 计的就是这个量（agent#60）。它**不再单独**当「预算是否耗尽」
 	// 的判据（agent#88：数到 budget 只说明末轮模型已发 tool_calls，随后的工具
@@ -675,6 +695,7 @@ func (h *reactHandler) handle(mv *adk.MessageVariant) error {
 	// 兜底路径），不再自维护 id→name 回填 map（此前两 handler 各一份，
 	// 流式窗口内还依赖 assistant 声明先到）。
 	if mv.Role == schema.Tool {
+		h.lastToolText = mv.Message.Content
 		if h.onEvent != nil {
 			h.onEvent(Event{Type: EventToolResult, CallID: mv.Message.ToolCallID,
 				Tool: mv.Message.ToolName, Text: mv.Message.Content})
