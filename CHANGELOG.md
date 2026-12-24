@@ -2,6 +2,19 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.20.0] — 2026-12-24
+
+### 新增(agentrun)：透传 adk ModelRetryConfig/ModelFailoverConfig——补流中失败恢复（agent#235）
+
+- Config 新增 ModelRetryConfig / ModelFailoverConfig，原样喂给 adk.ChatModelAgentConfig
+- NewModelRetryBackoffFunc 把 llm/port.BackoffCurve 平移为 adk BackoffFunc（attempt 1 基）
+- Validate 双层门控：与 llm RateLimitRetryModel / FailoverModel 装饰器互斥（构造期拒绝防双计）
+- 流式事件流尾部 *adk.WillRetryError 映射为 EventAttemptRetry 并丢弃残缺尝试消息（不误判失败/不计数）；
+  mid-stream 失败可经 ADK 重试/切备模型恢复
+- 测试：双层门控、回调必填、mid-stream retry/failover 恢复、退避曲线平移
+
+- 杂务(fmt)：gofmt -s 对齐 reactHandler/planEventHandler 字段对齐
+
 ## [v0.19.1] — 2026-12-24
 
 ### 重构(agentrun)：工具结果事件改读消息自带 ToolName——删两份 id→name 回填 map
