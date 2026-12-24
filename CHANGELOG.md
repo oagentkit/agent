@@ -161,8 +161,24 @@ close #77
 - 构建：依赖地板对齐——pkg → v0.61.2
 - 构建：依赖地板对齐——pkg v0.60.0 → v0.61.1
 
-- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.89.1
+- 杂务(deps)：依赖地板追到最新——github.com/oagentkit/llm v0.27.5
 
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oagentkit/llm` | `v0.27.4` | `v0.27.5` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(changelog)：预写 v0.19.0 待发版段
+
+* chore(deps): 依赖地板追到最新——github.com/oekit/pkg v0.89.1
 | 依赖 | 现地板 | 抬到 |
 |---|---|---|
 | `github.com/oekit/pkg` | `v0.89.0` | `v0.89.1` |
@@ -175,6 +191,10 @@ oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落�
 与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
 只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
 无站点生成物（该仓不需要）
+* docs(changelog): 预写 v0.19.0 待发版段
+由 release.py prewrite 生成。
+本提交**只**改 CHANGELOG.md——混入别的文件会被 squash 合成一个提交，
+生成器按「实际改了哪些文件」剔除零信息量提交的判据就会失效。
 
 - 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.89.0
 
@@ -409,6 +429,7 @@ pkg v0.42.0 的 parseRetryAfter 对 >5min 建议返回 0（防 int64 溢出）�
 （agent#91）保留为纵深防御，注释同步。
 
 
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.89.1
 ## [v0.18.3] — 2026-12-12
 
 - 杂务(deps)：依赖地板追到最新——github.com/oagentkit/llm v0.27.4
