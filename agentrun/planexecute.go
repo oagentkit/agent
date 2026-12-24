@@ -177,7 +177,7 @@ func planExecuteOnce(ctx context.Context, cfg PlanExecuteConfig, maxSteps int, g
 	// ⚠️ 只看流末一个（不扫全部消息）是刻意的：扫全部会把中间步骤的
 	// {"response":...} 输出认成终稿。代价是「流末恰好不是信封」时拿不到信封，
 	// 那种情况按纯文本终稿处理（agent#58）。
-	h := &planEventHandler{onEvent: onEvent, toolCalled: map[string]string{}}
+	h := &planEventHandler{onEvent: onEvent}
 	err = drainEventsFull(iter, "plan-execute", h.handle)
 	if err != nil {
 		// 先叫停后台 ADK 运行，再把错误返回出去（不等、不替换原错误）。
@@ -217,7 +217,6 @@ const (
 // 都经 lastAssistant 这一个口子，末条为准）——本次只加事件出口，不改判定。
 type planEventHandler struct {
 	onEvent    func(Event)
-	toolCalled map[string]string // tool_call id → 工具名（回填 tool_result）
 	// lastAssistant 末条「assistant 且无工具调用且正文非空」的消息正文（终稿候选）。
 	lastAssistant string
 	// sawRespond 是否收到框架的 BreakLoop 信号（replanner 判定完成）。
@@ -238,20 +237,20 @@ func (h *planEventHandler) handle(event *adk.AgentEvent) error {
 	if mv.Message == nil {
 		return nil
 	}
-	// 工具结果消息：回填工具名（配对依据是原生调用 ID）。
+	// 工具结果消息：外发 tool_result 事件。工具名读消息自带的 ToolName
+	// （eino ToolsNode/adk 包装恒填，见 agentrun.go 同款收编）。
 	if mv.Role == schema.Tool {
 		if h.onEvent != nil {
 			h.onEvent(Event{Type: EventToolResult, CallID: mv.Message.ToolCallID,
-				Tool: h.toolCalled[mv.Message.ToolCallID], Text: mv.Message.Content})
+				Tool: mv.Message.ToolName, Text: mv.Message.Content})
 		}
 		return nil
 	}
 	if mv.Role != schema.Assistant {
 		return nil
 	}
-	// 工具调用声明（执行器）：记 id→工具名（回填 tool_result 用）并外发。
+	// 工具调用声明（执行器）：外发。
 	for _, tc := range mv.Message.ToolCalls {
-		h.toolCalled[tc.ID] = tc.Function.Name
 		if h.onEvent != nil {
 			h.onEvent(Event{Type: EventToolCall, CallID: tc.ID, Tool: tc.Function.Name, Args: tc.Function.Arguments})
 		}
