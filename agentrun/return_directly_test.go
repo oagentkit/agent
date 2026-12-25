@@ -81,4 +81,3 @@ func TestRunToolReturnDirectly(t *testing.T) {
 		t.Fatalf("EventToolResult 应恰好一次：got %d", toolResults)
 	}
 }
-
