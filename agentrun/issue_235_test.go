@@ -25,6 +25,9 @@ type retryScriptModel struct {
 	failAt  int
 	final   string
 	failBar bool // false=mid-stream error；true=Stream() 直接报错
+	// usage 非 nil 时给成功尝试的流式消息附 ResponseMeta（agent#248 用例用：
+	// OnUsage 由收流后的 ResponseMeta 提取，需要成功轮带用量元数据）。
+	usage *schema.TokenUsage
 }
 
 func (m *retryScriptModel) next() int {
@@ -58,7 +61,11 @@ func (m *retryScriptModel) Stream(ctx context.Context, in []*schema.Message, opt
 			sw.Send(nil, errors.New("script: mid-stream boom"))
 			return
 		}
-		sw.Send(&schema.Message{Role: schema.Assistant, Content: m.final}, nil)
+		msg := &schema.Message{Role: schema.Assistant, Content: m.final}
+		if m.usage != nil {
+			msg.ResponseMeta = &schema.ResponseMeta{FinishReason: "stop", Usage: m.usage}
+		}
+		sw.Send(msg, nil)
 	}()
 	return sr, nil
 }
@@ -189,6 +196,95 @@ func TestRun_ModelFailoverConfig_midStreamRecovery(t *testing.T) {
 	}
 	if primary.calls != 1 || backup.calls != 1 {
 		t.Fatalf("期望 主1/备1 次调用，实际 主%d/备%d", primary.calls, backup.calls)
+	}
+}
+
+// TestRun_ModelRetryConfig_midStreamRecovery_WithOnUsage：agent#248——Config.OnUsage
+// 与 ModelRetryConfig 同时启用时，首轮 mid-stream 失败的残缺尝试在 streamDeltas
+// 以 *adk.WillRetryError 收口并返回 (nil, nil)；handle 必须在该路径上跳过本次
+// 尝试（先判 full == nil 再解引用 ResponseMeta），否则 nil 指针 panic 击穿整 Run。
+// 恢复后终稿来自重试轮，OnUsage 只在成功轮按 ResponseMeta 回调一次。
+func TestRun_ModelRetryConfig_midStreamRecovery_WithOnUsage(t *testing.T) {
+	m := &retryScriptModel{failAt: 1, final: "recovered", usage: &schema.TokenUsage{
+		PromptTokens: 3, CompletionTokens: 4, TotalTokens: 7,
+	}}
+	var mu sync.Mutex
+	var usages []Usage
+	out, err := Run(context.Background(), Config{
+		Name:        "retry-midstream-onusage",
+		Instruction: "test",
+		Model:       m,
+		ModelRetryConfig: &adk.ModelRetryConfig{
+			MaxRetries: 1,
+			ShouldRetry: func(_ context.Context, rc *adk.RetryContext) *adk.RetryDecision {
+				if rc.Err != nil {
+					return &adk.RetryDecision{Retry: true, Backoff: time.Millisecond}
+				}
+				return nil
+			},
+		},
+		OnUsage: func(_ context.Context, u Usage) {
+			mu.Lock()
+			usages = append(usages, u)
+			mu.Unlock()
+		},
+	}, "hi")
+	if err != nil {
+		t.Fatalf("mid-stream 失败应被 ModelRetryConfig 恢复，得到错误：%v", err)
+	}
+	if out != "recovered" {
+		t.Fatalf("终稿应来自重试轮 recovered，实际 %q", out)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(usages) != 1 {
+		t.Fatalf("残缺尝试不应触发 OnUsage，仅成功轮回调一次：got %d %+v", len(usages), usages)
+	}
+	if usages[0].TotalTokens != 7 || usages[0].FinishReason != "stop" {
+		t.Fatalf("OnUsage 应带成功轮 ResponseMeta 的用量与收尾原因：%+v", usages[0])
+	}
+}
+
+// TestRun_ModelFailoverConfig_midStreamRecovery_WithOnUsage：agent#248——同一路径
+// 在切备模型（ModelFailoverConfig）下也不得 panic（主模型 mid-stream 失败的残缺
+// 尝试被丢弃，备模型成功轮的用量正常回调）。
+func TestRun_ModelFailoverConfig_midStreamRecovery_WithOnUsage(t *testing.T) {
+	primary := &retryScriptModel{failAt: 1, final: "primary-ok"}
+	backup := &retryScriptModel{final: "backup-ok", usage: &schema.TokenUsage{
+		PromptTokens: 5, CompletionTokens: 6, TotalTokens: 11,
+	}}
+	var mu sync.Mutex
+	var usages []Usage
+	out, err := Run(context.Background(), Config{
+		Name:        "failover-midstream-onusage",
+		Instruction: "test",
+		Model:       primary,
+		ModelFailoverConfig: &adk.ModelFailoverConfig[*schema.Message]{
+			MaxRetries:     1,
+			ShouldFailover: func(_ context.Context, _ *schema.Message, err error) bool { return err != nil },
+			GetFailoverModel: func(_ context.Context, _ *adk.FailoverContext[*schema.Message]) (model.BaseModel[*schema.Message], []*schema.Message, error) {
+				return backup, nil, nil
+			},
+		},
+		OnUsage: func(_ context.Context, u Usage) {
+			mu.Lock()
+			usages = append(usages, u)
+			mu.Unlock()
+		},
+	}, "hi")
+	if err != nil {
+		t.Fatalf("mid-stream 失败应被 ModelFailoverConfig 切到备模型，得到错误：%v", err)
+	}
+	if out != "backup-ok" {
+		t.Fatalf("终稿应来自备模型 backup-ok，实际 %q", out)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(usages) != 1 {
+		t.Fatalf("残缺尝试不应触发 OnUsage，仅备模型成功轮回调一次：got %d %+v", len(usages), usages)
+	}
+	if usages[0].TotalTokens != 11 {
+		t.Fatalf("OnUsage 应带备模型成功轮的用量：%+v", usages[0])
 	}
 }
 
