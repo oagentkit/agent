@@ -2,12 +2,14 @@ package agentrun
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
+	"github.com/cloudwego/eino/schema"
 
 	"github.com/oagentkit/llm/llmtest"
 )
@@ -79,5 +81,76 @@ func TestRunToolReturnDirectly(t *testing.T) {
 	}
 	if toolResults != 1 {
 		t.Fatalf("EventToolResult 应恰好一次：got %d", toolResults)
+	}
+}
+
+// emptyDirectTool 直接返回任意原文的工具：用于验证空/仅空白结果的直接返回
+// 分类（agent#245/#246）。
+type emptyDirectTool struct {
+	name string
+	out  string
+}
+
+func (t *emptyDirectTool) Info(_ context.Context) (*schema.ToolInfo, error) {
+	return &schema.ToolInfo{
+		Name: t.name,
+		Desc: "请求直接返回并吐出指定原文",
+		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
+			"note": {Type: schema.String, Desc: "忽略"},
+		}),
+	}, nil
+}
+
+func (t *emptyDirectTool) InvokableRun(ctx context.Context, _ string, _ ...tool.Option) (string, error) {
+	if err := adk.SetToolReturnDirectly(ctx); err != nil {
+		return "", err
+	}
+	return t.out, nil
+}
+
+// TestRunToolReturnDirectly_EmptyResultEmptyContent：SetToolReturnDirectly 且
+// 工具结果为 "" / 仅空白时，直接返回形态仍成立——终稿为空按空终稿口径报
+// FinalMissingError{EmptyContent:true}（「最终答复为空」），而不是被空文本
+// 挡掉判据误报 EmptyContent:false（「未产出最终文本」，agent#245/#246）。
+func TestRunToolReturnDirectly_EmptyResultEmptyContent(t *testing.T) {
+	const toolName = "direct_blank"
+	for _, tc := range []struct {
+		name  string
+		out   string
+		textN int // EventText 次数：与 assistant 终稿同口径（仅非空文本外发）
+	}{
+		{"空串", "", 0},
+		{"仅空白", "  \n\t ", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := &llmtest.ToolModel{Model: &llmtest.Model{RepeatLast: true, Script: []llmtest.Resp{
+				{ToolCalls: llmtest.ToolCall(toolName, `{"note":"x"}`)},
+			}}}
+			var textEvents []string
+			out, err := Run(context.Background(), Config{
+				Name: "probe", Instruction: "调用 " + toolName, Model: model,
+				Tools: []tool.BaseTool{&emptyDirectTool{name: toolName, out: tc.out}},
+			}, "调用 "+toolName, WithOnEvent(func(ev Event) {
+				if ev.Type == EventText {
+					textEvents = append(textEvents, ev.Text)
+				}
+			}))
+			if out != "" {
+				t.Fatalf("空结果直接返回不应产出终稿文本：out=%q", out)
+			}
+			var fme *FinalMissingError
+			if !errors.As(err, &fme) {
+				t.Fatalf("空结果直接返回应报 *FinalMissingError，实际 %T: %v", err, err)
+			}
+			if !fme.EmptyContent {
+				t.Fatalf("空结果直接返回应归 EmptyContent=true（最终答复为空），实际 %+v", fme)
+			}
+			if len(textEvents) != tc.textN {
+				t.Fatalf("EventText 应恰好 %d 次（与 assistant 终稿同口径），实际 %d 次：%q", tc.textN, len(textEvents), textEvents)
+			}
+			if tc.textN > 0 && textEvents[0] != tc.out {
+				t.Fatalf("EventText 文本应等于工具结果原文：got %q want %q", textEvents[0], tc.out)
+			}
+		})
 	}
 }

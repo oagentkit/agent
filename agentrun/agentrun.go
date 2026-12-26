@@ -542,10 +542,15 @@ func run(ctx context.Context, cfg Config, query string, onEvent func(Event)) (st
 	// 终稿（不经模型总结）；空结果按空终稿口径走 finalMissingError(true)。
 	// 判据成立的排他性：正常流程 tool 之后必有下一轮模型调用（assistant
 	// 终稿或调用失败/迭代耗尽走错误路径），不会以「末条=tool 消息」干净收场。
-	if !h.sawFinal && h.lastToolText != "" {
+	// 判据只看末条消息角色（lastWasTool），不看结果文本是否为空：空/仅空白
+	// 工具结果同样是直接返回形态，须落入下方 TrimSpace 判空的 EmptyContent=
+	// true 口径（agent#245/#246：此前用 lastToolText != "" 当判据，空结果被
+	// 挡掉后误报「未产出最终文本」）。EventText 与 assistant 终稿同口径——
+	// 仅非空文本外发。
+	if !h.sawFinal && h.lastWasTool {
 		h.sawFinal = true
 		h.finalText = h.lastToolText
-		if h.onEvent != nil {
+		if h.onEvent != nil && h.finalText != "" {
 			h.onEvent(Event{Type: EventText, Text: h.finalText})
 		}
 	}
@@ -646,6 +651,11 @@ type reactHandler struct {
 	// 总结）。正常流程 tool 之后必有下一轮模型调用（assistant 终稿或错误
 	// 路径），干净结束 + 末条为 tool 消息 ⇒ 直接返回形态的唯一判据。
 	lastToolText string
+	// lastWasTool 末条消息是否为 tool 结果消息：直接返回形态的判据事实位。
+	// 不能用 lastToolText 是否为空代替（agent#245/#246：空/仅空白工具结果
+	// 同样是直接返回形态，应走 EmptyContent=true 的「最终答复为空」口径）。
+	// tool 结果消息置 true；assistant 消息（tool_calls 调用轮/终稿）置 false。
+	lastWasTool bool
 	// modelCalls 收到的 assistant 消息数 = 模型调用次数（一轮生成一条）。
 	// MaxIterations 计的就是这个量（agent#60）。它**不再单独**当「预算是否耗尽」
 	// 的判据（agent#88：数到 budget 只说明末轮模型已发 tool_calls，随后的工具
@@ -696,6 +706,7 @@ func (h *reactHandler) handle(mv *adk.MessageVariant) error {
 	// 流式窗口内还依赖 assistant 声明先到）。
 	if mv.Role == schema.Tool {
 		h.lastToolText = mv.Message.Content
+		h.lastWasTool = true
 		if h.onEvent != nil {
 			h.onEvent(Event{Type: EventToolResult, CallID: mv.Message.ToolCallID,
 				Tool: mv.Message.ToolName, Text: mv.Message.Content})
@@ -707,6 +718,8 @@ func (h *reactHandler) handle(mv *adk.MessageVariant) error {
 	}
 	// 一条 assistant 消息 = 一次模型调用（流式在收流 concat 后只走一遍这里）
 	h.modelCalls++
+	// 末条消息不再是 tool 结果（调用轮或终稿）——直接返回判据事实位复位。
+	h.lastWasTool = false
 	// 思考过程先于动作/答复（同一 assistant 消息内 reasoning_content 先产出）；
 	// 末轮思考留存供终稿缺失救回（不依赖 onEvent 是否装配）。
 	if mv.Message.ReasoningContent != "" {
