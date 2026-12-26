@@ -2,6 +2,126 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.21.1] — 2026-12-26
+
+### 修复(agentrun)：流式重试/failover 的残缺尝试先判空再解引用——OnUsage 与 ModelRetry 同开不再 panic（agent#248）
+
+Config.OnUsage（流式每轮用量回调）与 ModelRetryConfig/ModelFailoverConfig（流中
+失败恢复）是正交的文档化能力。mid-stream 失败的尝试在事件副本流尾部以
+*adk.WillRetryError 收口，streamDeltas 对其返回 (nil, nil) 丢弃残缺消息；handle
+却在 err==nil 分支里、跳过判空之前先解引用 full.ResponseMeta——full 为 nil 时
+nil 指针 panic，把可恢复的失败升级成整 Run 崩溃（OnUsage 为 nil 时 h.onUsage!=nil
+短路侥幸不炸，既有恢复测试都没挂 OnUsage 故全绿）。
+修法：streamDeltas 返回后立即判 full == nil 即 return nil（丢弃本次残缺尝试，
+后续重试/切备事件随后到达），先于耗时计算与 ResponseMeta 解引用。
+回归测试：issue_235_test.go 新增 ModelRetryConfig / ModelFailoverConfig 两个
+mid-stream 恢复 + OnUsage 用例（stub 成功轮附 ResponseMeta 用量）——修复前
+agentrun.go:676 nil 指针 panic 实测复现，修复后恢复终稿且 OnUsage 仅在成功轮
+回调一次。
+
+### 修复(agentrun)：TestRunStreamingUsageDuration 下界加容差——墙钟取整/调度边界差不再随机判红（agent#247）
+
+用例守的是「用量耗时测量点覆盖生成窗口、耗时非恒 0」，却拿注入的 120ms 帧间隔当
+无容差硬下界。DurationMS = time.Since(start).Milliseconds() 为整数毫秒向下取整，
+且测量起点（handler 拿到模型流）与 mock 睡眠起点存在调度边界差——并行测试负载下
+实测 118ms < 120ms 判红（测量点本身正常）。
+下界改为 chunkDelayMS/2（60ms）：留出墙钟取整与调度容差，仍远高于 0、足以守住
+「测量点被改坏 / 耗时恒 0」的回归面；同步更新用例注释写明容差理由。
+
+### 修复(agentrun)：直接返回判据改用末条角色事实位——空/空白工具结果归 EmptyContent=true（agent#245 #246）
+
+SetToolReturnDirectly 的直接返回判定原先写成 `!sawFinal && lastToolText != ""`：
+工具结果为 "" / 仅空白时判据被空文本挡掉，sawFinal 保持 false，最终流入
+FinalMissingError{EmptyContent:false}（文案「未产出最终文本」），与注释承诺的
+「空结果按空终稿口径走 finalMissingError(true)」相反，消费方按 EmptyContent 分流
+重试策略时会把空工具结果误判成「没终稿」。
+修法：reactHandler 新增独立事实位 lastWasTool（tool 结果消息置 true、assistant
+消息复位 false），直接返回判据改为 `!sawFinal && lastWasTool`，进入后允许
+lastToolText == ""，统一由既有 TrimSpace(finalText)=="" 产出
+finalMissingError(true)。EventText 与 assistant 终稿同口径——仅非空文本外发。
+回归测试：TestRunToolReturnDirectly_EmptyResultEmptyContent 覆盖 "" 与仅空白
+两形态，断言 *FinalMissingError{EmptyContent:true}；既有非空直接返回的
+EventText 恰一次断言保持通过。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oagentkit/textx v0.17.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oagentkit/textx` | `v0.16.0` | `v0.17.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oagentkit/llm v0.28.2
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oagentkit/llm` | `v0.28.1` | `v0.28.2` |
+| `github.com/oekit/logx` | `v0.19.0` | `v0.19.1` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oagentkit/llm v0.28.1
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oagentkit/llm` | `v0.28.0` | `v0.28.1` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(agentrun)：格式化漏网测试 + 删掉误提交的无断言探针
+
+现象
+agent 的 main CI 从 78df269（feat(agentrun): 采纳 adk.SetToolReturnDirectly，
+#241）起红在 Lint job：
+    以下文件需要格式化（请运行 make fmt）：
+    agentrun/return_directly_test.go
+    agentrun/zz_probe_rd_test.go
+Test / CHANGELOG coverage / Receipts / Matrix registration / API lifecycle
+全绿——红的只是 gofmt 一道。
+根因
+#241 提交时带进两个未格式化文件，其中 agentrun/zz_probe_rd_test.go 是**探索用
+探针**（74 行、零断言，只有 t.Logf 打印事件流）：它恒真通过，在测试二进制里
+冒充一条「覆盖」，同时把 Lint 判红。
+改了什么
+- agentrun/return_directly_test.go：gofmt（纯格式化，断言一字未动）。
+- agentrun/zz_probe_rd_test.go：删除——零断言探针不进仓。它引用的 directIn /
+  directOut 定义在 return_directly_test.go（真测试，带 t.Fatalf 断言），
+  删除后类型仍有使用者，编译面不变。
+判据与自证
+本 PR 不改行为，判据即门禁本身：
+- gofmt -l . 无输出（修复前：agentrun/return_directly_test.go、
+  agentrun/zz_probe_rd_test.go 两处未格式化）；
+- go vet ./... 通过；
+- go test ./... -race -count=1 全绿（删除探针后断言数不变——它本就没有断言）；
+- 矩阵级扫描：origin/main 上按 (^|/)zz_[^/]*\.go$、probe_、scratch 全量检索，
+  修复前仅 agentrun/zz_probe_rd_test.go 一处命中，修复后零命中。
+未核验边界
+- 本 PR 修的是他人 PR（#241）留下的残留，不含任何功能改动；#241 的行为变更
+  （adk.SetToolReturnDirectly 接入终稿判定）未在本 PR 触碰。
+- 仅 darwin/arm64 实跑，linux 未验证。
+
+
 ## [v0.21.0] — 2026-12-25
 
 ### 新增(agentrun)：采纳 adk.SetToolReturnDirectly——工具直接返回语义接入终稿判定（eino v0.9.24+）
