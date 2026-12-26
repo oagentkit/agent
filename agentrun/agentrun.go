@@ -677,6 +677,15 @@ func (h *reactHandler) handle(mv *adk.MessageVariant) error {
 		if err != nil {
 			return err
 		}
+		// 本次流式尝试被 ADK 内置重试/failover 拒绝收口（streamDeltas 的
+		// *adk.WillRetryError 路径返回 (nil, nil)，agent#235/#248）：残缺尝试的
+		// 消息丢弃，后续重试/切备模型的新事件随后到达。判空必须先于
+		// full.ResponseMeta 解引用——否则 OnUsage 与 ModelRetryConfig/
+		// ModelFailoverConfig 同时启用时，mid-stream 失败（可恢复）会被 nil 指针
+		// panic 升级成整 Run 崩溃（agent#248）。
+		if full == nil {
+			return nil
+		}
 		durationMS := time.Since(start).Milliseconds()
 		mv.Message = full
 		mv.IsStreaming = false
