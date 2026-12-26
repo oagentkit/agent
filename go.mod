@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/cloudwego/eino v0.9.24
 	github.com/cloudwego/eino-ext/components/model/openai v0.1.13
-	github.com/oagentkit/llm v0.28.1
+	github.com/oagentkit/llm v0.28.2
 	github.com/oagentkit/textx v0.16.0
 	github.com/oekit/pkg v0.90.0
 	gopkg.in/yaml.v3 v3.0.1
@@ -37,7 +37,7 @@ require (
 	github.com/modern-go/reflect2 v1.0.2 // indirect
 	github.com/nikolalohinski/gonja v1.5.3 // indirect
 	github.com/oekit/concurrency v0.55.0 // indirect
-	github.com/oekit/logx v0.19.0 // indirect
+	github.com/oekit/logx v0.19.1 // indirect
 	github.com/pelletier/go-toml/v2 v2.4.3 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/sirupsen/logrus v1.10.2 // indirect
