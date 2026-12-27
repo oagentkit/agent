@@ -13,6 +13,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"reflect"
 	"strings"
 	"unicode/utf8"
 
@@ -120,6 +121,11 @@ func New(cfg *Config) (*Router, error) {
 	if len(cfg.Routes) == 0 {
 		return nil, fmt.Errorf("router: Routes 不能为空")
 	}
+	// typed-nil 决策面（接口非 nil、持有 nil 指针）与未配置同口径：归一为
+	// nil 回落 LLM 面，而不是进入 r.decFace != nil 分支后调 nil 接收者方法 panic。
+	if isNilValue(cfg.DecisionFace) {
+		cfg.DecisionFace = nil
+	}
 	byName := map[string]Route{}
 	for _, r := range cfg.Routes {
 		if r.Name == "" || r.Handle == nil {
@@ -156,6 +162,20 @@ func New(cfg *Config) (*Router, error) {
 		decShadow:   cfg.DecisionShadow,
 		decObserver: cfg.DecisionObserver,
 	}, nil
+}
+
+// isNilValue 接口值的 nil 判定（含包装在接口里的 typed-nil 指针）：只判
+// face == nil 会把 typed-nil DecisionFace 当成已配置。
+func isNilValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func:
+		return rv.IsNil()
+	}
+	return false
 }
 
 // checkThreshold 门槛值域构造期校验（agent#130）：「门槛自守」承诺此前只覆盖
